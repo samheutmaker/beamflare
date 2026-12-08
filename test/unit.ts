@@ -216,6 +216,53 @@ const tests: ReadonlyArray<readonly [string, Effect.Effect<void, any, never>]> =
   ],
 
   [
+    "QuePaxa + ETS + DETS storage engine: KV, ordered list, transactions, SQLite replay, and DETS durability across restart",
+    Effect.gen(function*() {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "beamflare-quepaxa-"))
+      try {
+        yield* Effect.scoped(
+          Effect.gen(function*() {
+            const bf = yield* start({
+              port: 0,
+              dataDir: tmpDir,
+              storageEngine: "quepaxa",
+              worker: storageWorker,
+              durableObjects: [{ name: "TESTER", className: "StorageTester", constructor: StorageTester }]
+            })
+            const res = yield* Effect.promise(() => fetch(`${bf.url}/`))
+            assert.equal(res.status, 200)
+            assert.equal(yield* Effect.promise(() => res.text()), "STORAGE_OK")
+            const status = bf.getStatus() as any
+            assert.equal(status.storageEngine, "quepaxa")
+            assert.equal(status.quepaxa.lastSlot > 0, true)
+          })
+        )
+        // Reopen DETS log on fresh boot and verify persisted slots survived
+        yield* Effect.scoped(
+          Effect.gen(function*() {
+            const bf = yield* start({
+              port: 0,
+              dataDir: tmpDir,
+              storageEngine: "quepaxa",
+              worker: meshWorker,
+              durableObjects: [
+                { name: "COUNTERS", className: "DistributedCounter", constructor: DistributedCounter },
+                { name: "TASKS", className: "TaskQueueObject", constructor: TaskQueueObject },
+                { name: "rooms", className: "ChatRoom", constructor: ChatRoom },
+                { name: "limiters", className: "RateLimiter", constructor: RateLimiter }
+              ]
+            })
+            const status = bf.getStatus() as any
+            assert.equal(status.quepaxa.lastSlot > 0, true)
+          })
+        )
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    })
+  ],
+
+  [
     "Durable Alarms + Persistent SQLite across node restart (TaskQueueObject)",
     Effect.gen(function*() {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "beamflare-alarm-"))

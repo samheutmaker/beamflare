@@ -1,3 +1,4 @@
+import path from "node:path"
 import { Context, Effect, Layer, type Scope } from "effect"
 import { BeamRuntime, Cluster, DynamicSupervisor, ETS, GenServer } from "@tsbeam/effect"
 import {
@@ -7,6 +8,14 @@ import {
   type NodeRouterCall
 } from "../cluster/NodeRouter"
 import { ownerFor } from "../cluster/ShardRing"
+import { DetsLog } from "../consensus/DetsLog"
+import {
+  QUEPAXA_RECORDER_NAME,
+  QuePaxaEngine,
+  QuePaxaRecorderDef,
+  type QuePaxaStats
+} from "../consensus/QuePaxa"
+import { QuePaxaStateMachine } from "../storage/ReplicatedStorage"
 import type {
   BeamflareConfig,
   DurableObjectBindingConfig,
@@ -18,7 +27,8 @@ import type {
 import { installCloudflareGlobals } from "../ws/WebSocketPair"
 import {
   type DoActorCall,
-  DurableObjectActorDef
+  DurableObjectActorDef,
+  type QuePaxaContext
 } from "./DurableObjectActor"
 import { BeamflareDurableObjectId } from "./DurableObjectId"
 import { startGateway } from "./Gateway"
@@ -29,6 +39,8 @@ export interface BeamflareInstance {
   readonly host: string
   readonly port: number
   readonly url: string
+  readonly storageEngine: "quepaxa" | "sqlite"
+  readonly quepaxa?: QuePaxaEngine
   readonly env: Record<string, unknown>
   readonly fetch: (requestOrUrl: Request | string, init?: RequestInit) => Promise<Response>
   readonly ownerFor: (bindingName: string, nameOrId: string) => string
@@ -59,6 +71,8 @@ export const start = (
     const requestedPort = config.port ?? 8787
     const advertiseHost = config.cluster?.advertiseHost ?? host
     const dataDir = config.dataDir ?? ":memory:"
+    const storageEngine: "quepaxa" | "sqlite" =
+      config.storageEngine ?? (config.cluster && config.cluster.strategy !== "none" ? "quepaxa" : "sqlite")
 
     // 1. Optional distributed Erlang Cluster topology manager
     const clusterCfg = config.cluster
@@ -107,6 +121,39 @@ export const start = (
     let boundPort = requestedPort
     const instanceNonce = Math.random().toString(36).slice(2, 8)
 
+    // 2b. Optional QuePaxa Consensus Engine (ETS ordered_set + per-node local otp:dets + disterl)
+    let quepaxaCtx: QuePaxaContext | undefined = undefined
+    if (storageEngine === "quepaxa") {
+      const detsPath = dataDir === ":memory:" ? ":memory:" : path.join(dataDir, "quepaxa.dets")
+      const detsLog = yield* Effect.acquireRelease(
+        Effect.sync(() => new DetsLog(detsPath, `${selfNode}_${instanceNonce}`)),
+        (log) => Effect.sync(() => log.close())
+      )
+      const sm = yield* Effect.acquireRelease(
+        Effect.sync(() => new QuePaxaStateMachine()),
+        (machine) => Effect.sync(() => machine.close())
+      )
+      // Replay persisted local DETS log into hot ETS + SQLite state machines on boot!
+      for (const entry of detsLog.allEntries()) {
+        sm.applyEntry(entry)
+      }
+      const onDecided = (entry: any) => {
+        sm.applyEntry(entry, selfNode)
+      }
+      yield* GenServer.startLink(
+        QuePaxaRecorderDef,
+        { log: detsLog, onDecided },
+        { name: QUEPAXA_RECORDER_NAME }
+      ).pipe(Effect.mapError((e) => new Error(e.message)))
+
+      const engine = new QuePaxaEngine({
+        selfNode,
+        log: detsLog,
+        onDecided
+      })
+      quepaxaCtx = { engine, sm }
+    }
+
     const getOrSpawnLocalActor = async (
       bindingName: string,
       id: DurableObjectId
@@ -120,6 +167,10 @@ export const start = (
       if (!binding) {
         throw new Error(`Unknown Durable Object binding '${bindingName}'`)
       }
+      if (quepaxaCtx !== undefined) {
+        // Ensure local replica is caught up to latest decided QuePaxa slot before waking DO
+        await quepaxaCtx.engine.catchUp()
+      }
       const actorName = `bf_do_${instanceNonce}_${bindingName}_${id.toString()}`
       const spec = await Effect.runPromise(
         GenServer.childSpec(
@@ -129,7 +180,8 @@ export const start = (
             id,
             ctor: binding.constructor,
             env,
-            dataDir
+            dataDir,
+            quepaxa: quepaxaCtx
           },
           { id: actorName, name: actorName, restart: "transient" }
         )
@@ -244,6 +296,8 @@ export const start = (
         liveNodes,
         httpHost: advertiseHost,
         httpPort: boundPort,
+        storageEngine,
+        quepaxa: quepaxaCtx ? quepaxaCtx.engine.getStats() : null,
         activeObjects: localActors.size,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
         totalRequests: metrics.raw.get("total_requests") ?? 0,
@@ -293,6 +347,8 @@ export const start = (
       host: gateway.host,
       port: gateway.port,
       url: `http://${gateway.host}:${gateway.port}`,
+      storageEngine,
+      quepaxa: quepaxaCtx?.engine,
       env,
       fetch: directFetch,
       ownerFor: (bindingName: string, nameOrId: string) => {

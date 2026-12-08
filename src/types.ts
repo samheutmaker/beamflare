@@ -126,8 +126,15 @@ export interface BeamflareConfig {
   readonly port?: number
   /** HTTP/WebSocket bind host (default: "127.0.0.1") */
   readonly host?: string
-  /** Directory for per-DO SQLite databases (or ":memory:" for in-memory) */
+  /** Directory for per-DO SQLite databases or per-node DETS consensus logs (or ":memory:") */
   readonly dataDir?: string
+  /**
+   * Storage backend:
+   * - `"quepaxa"`: ETS ordered_set + per-node local `otp:dets` consensus log replicated
+   *   across BEAM nodes via Cloudflare's QuePaxa consensus algorithm (zero shared disk!).
+   * - `"sqlite"`: Per-DO embedded SQLite file via `node:sqlite`.
+   */
+  readonly storageEngine?: "quepaxa" | "sqlite"
   /** Worker default export `{ fetch(req, env, ctx) }` */
   readonly worker: WorkerHandler<any>
   /** Registered Durable Object bindings */

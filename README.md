@@ -6,10 +6,14 @@ Built on [`tsbeam`](https://github.com/ifharry/tsbeam) and [`@tsbeam/effect`](ht
 
 ## Architecture
 
-- **One OTP `GenServer` per Durable Object** under an Effect-managed `DynamicSupervisor` (single-writer linearizable execution + `blockConcurrencyWhile`).
-- **Embedded SQLite per Durable Object** via `tsbeam`'s native `libsqlite3` NIF (`node:sqlite` WAL mode), implementing both Cloudflare's KV API (`get`/`put`/`delete`/`list`/`transaction`) and SQLite API (`ctx.storage.sql.exec`).
-- **Rendezvous Hashing (`ShardRing`) + Distributed Erlang (`disterl`)**: Every node computes the exact same owner node for `(bindingName, objectId)` from live `Cluster` membership with zero coordinator hops. Remote `stub.fetch()` and Durable Object RPC route transparently over `disterl` (`beamflare_node_router` GenServer); remote WebSocket upgrades transparently proxy to the owning node's live actor.
-- **Automatic Node Failover**: When a BEAM node dies (`NodeDown`), surviving nodes automatically take ownership of affected shards and resume from persisted SQLite + re-armed alarms.
+- **QuePaxa Consensus Engine (Cloudflare Meerkat, Nov 2026) on `ETS` + `otp:dets` + `disterl`:**
+  - Every node runs a **QuePaxa Proposer + Recorder** (`beamflare_quepaxa_recorder` OTP `GenServer`) over Distributed Erlang.
+  - **Phase 0 Leader Fast Path (1 RTT)** when the optional leader is healthy; seamless **Phase 0 → 1 → 2 Leaderless Slow Path (3 RTTs)** when the leader crashes or slows down—**zero leader elections, zero Raft timeouts, zero shared disk**.
+  - **Hot reads from `ETS` (`ordered_set`)** (sub-microsecond lookups & ordered prefix scans) + **local durability in Erlang/OTP `otp:dets`** (each node persists only to its own local `.dets` disk log!).
+  - Full `ctx.storage.sql.exec()` compatibility via deterministic SQL state-machine replay from the QuePaxa log (plus optional standalone `storageEngine: "sqlite"` mode).
+- **One OTP `GenServer` per Durable Object** under an Effect-managed `DynamicSupervisor` (single-writer linearizable execution + `blockConcurrencyWhile` + durable alarms).
+- **Rendezvous Hashing (`ShardRing`) + Distributed Erlang (`disterl`)**: Every node computes the exact same owner node for `(bindingName, objectId)` from live `Cluster` membership with zero coordinator hops. Remote `stub.fetch()` and Durable Object RPC route transparently over `disterl`; remote WebSocket upgrades transparently proxy to the owning node's live actor.
+- **Zero-Shared-Disk Automatic Node Failover**: When a BEAM node (even the QuePaxa leader!) is `SIGKILL`'d, surviving nodes already hold every committed slot in their local `otp:dets` + `ETS`, immediately take over affected shards via Phase 2 QuePaxa decisions, and continue serving with zero data loss.
 
 ## Included Real Upstream Cloudflare Examples
 

@@ -1,6 +1,11 @@
 import path from "node:path"
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
+import type { QuePaxaEngine } from "../consensus/QuePaxa"
+import {
+  QuePaxaDurableObjectStorage,
+  type QuePaxaStateMachine
+} from "../storage/ReplicatedStorage"
 import { BeamflareSqliteStorage } from "../storage/SqliteStorage"
 import type {
   CFWebSocket,
@@ -8,6 +13,7 @@ import type {
   DurableObjectId,
   DurableObjectInstance,
   DurableObjectState,
+  DurableObjectStorage,
   SerializedRequest,
   SerializedResponse
 } from "../types"
@@ -88,11 +94,16 @@ export const deserializeResponse = (s: SerializedResponse): Response => {
 export interface DurableObjectHost {
   readonly bindingName: string
   readonly id: DurableObjectId
-  readonly storage: BeamflareSqliteStorage
+  readonly storage: DurableObjectStorage
   readonly instance: DurableObjectInstance
   readonly invokeFetch: (req: Request) => Promise<Response>
   readonly invokeRpc: (method: string, args: ReadonlyArray<unknown>) => Promise<unknown>
   readonly close: () => void
+}
+
+export interface QuePaxaContext {
+  readonly engine: QuePaxaEngine
+  readonly sm: QuePaxaStateMachine
 }
 
 export const createDurableObjectHost = (options: {
@@ -101,7 +112,9 @@ export const createDurableObjectHost = (options: {
   readonly ctor: DurableObjectConstructor<any>
   readonly env: Record<string, unknown>
   readonly dataDir: string
+  readonly quepaxa?: QuePaxaContext
 }): DurableObjectHost => {
+  const scopeKey = `${options.bindingName}:${options.id.toString()}`
   const dbPath = options.dataDir === ":memory:"
     ? ":memory:"
     : path.join(options.dataDir, options.bindingName, `${options.id.toString()}.sqlite`)
@@ -121,6 +134,13 @@ export const createDurableObjectHost = (options: {
   }
 
   let instance!: DurableObjectInstance
+  let quepaxaStorage: QuePaxaDurableObjectStorage | null = null
+
+  const flushIfNeeded = async () => {
+    if (quepaxaStorage !== null) {
+      await quepaxaStorage.flushPendingSql()
+    }
+  }
 
   const scheduleAlarmTimer = (scheduledTime: number | null) => {
     if (alarmTimer !== null) {
@@ -135,6 +155,7 @@ export const createDurableObjectHost = (options: {
       if (typeof instance.alarm === "function") {
         void enqueueExclusive(async () => {
           await instance.alarm!()
+          await flushIfNeeded()
         }).catch((err) => {
           console.error(`[beamflare] alarm error in ${options.bindingName}/${options.id.toString()}:`, err)
         })
@@ -142,7 +163,14 @@ export const createDurableObjectHost = (options: {
     }, delay)
   }
 
-  const storage = new BeamflareSqliteStorage(dbPath, scheduleAlarmTimer)
+  const storage: BeamflareSqliteStorage | QuePaxaDurableObjectStorage = options.quepaxa
+    ? (quepaxaStorage = new QuePaxaDurableObjectStorage(
+      scopeKey,
+      options.quepaxa.engine,
+      options.quepaxa.sm,
+      scheduleAlarmTimer
+    ))
+    : new BeamflareSqliteStorage(dbPath, scheduleAlarmTimer)
 
   const state: DurableObjectState = {
     id: options.id,
@@ -157,7 +185,11 @@ export const createDurableObjectHost = (options: {
     },
 
     blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
-      return enqueueExclusive(callback)
+      return enqueueExclusive(async () => {
+        const res = await callback()
+        await flushIfNeeded()
+        return res
+      })
     },
 
     acceptWebSocket(ws: CFWebSocket, tags?: ReadonlyArray<string>): void {
@@ -169,6 +201,7 @@ export const createDurableObjectHost = (options: {
           if (typeof instance.webSocketMessage === "function") {
             void enqueueExclusive(async () => {
               await instance.webSocketMessage!(bfWs, msg)
+              await flushIfNeeded()
             }).catch((err) => {
               if (typeof instance.webSocketError === "function") {
                 void instance.webSocketError(bfWs, err)
@@ -181,6 +214,7 @@ export const createDurableObjectHost = (options: {
           if (typeof instance.webSocketClose === "function") {
             void enqueueExclusive(async () => {
               await instance.webSocketClose!(bfWs, code, reason, wasClean)
+              await flushIfNeeded()
             }).catch(() => {})
           }
         }
@@ -217,7 +251,9 @@ export const createDurableObjectHost = (options: {
         return Promise.resolve(new Response("Durable Object does not implement fetch()", { status: 405 }))
       }
       return enqueueExclusive(async () => {
-        return await instance.fetch!(req)
+        const res = await instance.fetch!(req)
+        await flushIfNeeded()
+        return res
       })
     },
 
@@ -229,7 +265,9 @@ export const createDurableObjectHost = (options: {
         )
       }
       return enqueueExclusive(async () => {
-        return await fn.apply(instance, args as Array<any>)
+        const res = await fn.apply(instance, args as Array<any>)
+        await flushIfNeeded()
+        return res
       })
     },
 
@@ -265,6 +303,7 @@ export interface DoActorInit {
   readonly ctor: DurableObjectConstructor<any>
   readonly env: Record<string, unknown>
   readonly dataDir: string
+  readonly quepaxa?: QuePaxaContext
 }
 
 export const DurableObjectActorDef = GenServer.define<

@@ -159,10 +159,13 @@ async function main() {
     console.log("======================================================================\n")
 
     // 1. Boot 3 independent BEAM nodes networked over Distributed Erlang (disterl)
-    console.log("1. Launching 3 distributed BEAM nodes on ports 18781, 18782, 18783...")
+    //    EACH node gets its OWN private local DATA_DIR (ZERO shared filesystem!)
+    console.log("1. Launching 3 distributed BEAM nodes (QuePaxa + ETS + per-node DETS, ZERO shared disk)...")
     for (let i = 0; i < PORTS.length; i++) {
       const sname = `${PREFIX}${i + 1}`
       const port = PORTS[i]
+      const nodeDataDir = path.join(dataDir, `node-${i + 1}`)
+      fs.mkdirSync(nodeDataDir, { recursive: true })
       const child = spawn(
         "tsbeam",
         ["run", "--sname", sname, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
@@ -173,7 +176,8 @@ async function main() {
             TSBEAM_RUNTIME_DIR,
             PORT: String(port),
             HOST: "127.0.0.1",
-            DATA_DIR: dataDir,
+            DATA_DIR: nodeDataDir,
+            STORAGE_ENGINE: "quepaxa",
             CLUSTER_PREFIX: PREFIX
           },
           stdio: ["ignore", "pipe", "pipe"],
@@ -283,9 +287,13 @@ async function main() {
     assert.equal(failoverRes.status, 200)
     const failoverBody = await failoverRes.json()
     assert.notEqual(failoverBody.ownerNode, ledgerOwner, "Owner must fail over to a surviving node")
-    assert.equal(failoverBody.value, 200, `Expected persisted value 150 + 50 = 200, got ${failoverBody.value}`)
+    assert.equal(failoverBody.value, 200, `Expected QuePaxa-replicated value 150 + 50 = 200, got ${failoverBody.value}`)
+
+    const survivorStatus = await (await fetch(`http://127.0.0.1:${survivorPort}/__beamflare/status`)).json()
+    assert.equal(survivorStatus.storageEngine, "quepaxa")
+    assert.ok(survivorStatus.quepaxa.lastSlot >= 15, `Expected replicated QuePaxa log slots >= 15, got ${survivorStatus.quepaxa.lastSlot}`)
     console.log(
-      `   PASS  Automatic failover to '${failoverBody.ownerNode}' with ZERO data loss (150 + 50 = ${failoverBody.value})!`
+      `   PASS  ZERO-SHARED-DISK failover to '${failoverBody.ownerNode}' via QuePaxa+DETS (150 + 50 = ${failoverBody.value}, slots=${survivorStatus.quepaxa.lastSlot}, phase0=${survivorStatus.quepaxa.phase0FastDecisions}, phase2=${survivorStatus.quepaxa.phase2SlowDecisions})!`
     )
 
     console.log("\n======================================================================")

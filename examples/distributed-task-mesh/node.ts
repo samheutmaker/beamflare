@@ -6,12 +6,14 @@ import meshWorker, { DistributedCounter, TaskQueueObject } from "./worker"
 const port = Number(process.env.PORT || 8781)
 const host = process.env.HOST || "127.0.0.1"
 const dataDir = process.env.DATA_DIR || ":memory:"
+const storageEngine = (process.env.STORAGE_ENGINE as "quepaxa" | "sqlite" | undefined) || "quepaxa"
 const clusterPrefix = process.env.CLUSTER_PREFIX || "bf_"
 
 serve({
   port,
   host,
   dataDir,
+  storageEngine,
   worker: meshWorker,
   durableObjects: [
     { name: "COUNTERS", className: "DistributedCounter", constructor: DistributedCounter },

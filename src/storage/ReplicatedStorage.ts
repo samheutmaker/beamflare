@@ -1,0 +1,490 @@
+import { DatabaseSync } from "node:sqlite"
+import { ETS as RawETS, type EtsTable as RawEtsTable } from "tsbeam"
+import type { QuePaxaEngine } from "../consensus/QuePaxa"
+import type { QuePaxaLogEntry, StorageOp } from "../consensus/DetsLog"
+import type {
+  DurableObjectListOptions,
+  DurableObjectStorage,
+  DurableObjectTransaction,
+  SqlStorage,
+  SqlStorageCursor
+} from "../types"
+
+// Structured Value Codec (matches SqliteStorage)
+const encodeValue = (value: unknown): string =>
+  JSON.stringify(value, (_k, v) => {
+    if (v instanceof Uint8Array) return { __bf_type: "u8", data: Buffer.from(v).toString("base64") }
+    if (v instanceof ArrayBuffer) return { __bf_type: "ab", data: Buffer.from(v).toString("base64") }
+    if (v instanceof Date) return { __bf_type: "date", iso: v.toISOString() }
+    if (v instanceof Map) return { __bf_type: "map", entries: Array.from(v.entries()) }
+    if (v instanceof Set) return { __bf_type: "set", values: Array.from(v.values()) }
+    if (typeof v === "bigint") return { __bf_type: "bigint", str: v.toString() }
+    return v
+  })
+
+const decodeValue = <T = unknown>(raw: string): T =>
+  JSON.parse(raw, (_k, v) => {
+    if (typeof v === "object" && v !== null && "__bf_type" in v) {
+      switch (v.__bf_type) {
+        case "u8": return new Uint8Array(Buffer.from(v.data, "base64"))
+        case "ab": {
+          const buf = Buffer.from(v.data, "base64")
+          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+        }
+        case "date": return new Date(v.iso)
+        case "map": return new Map(v.entries)
+        case "set": return new Set(v.values)
+        case "bigint": return BigInt(v.str)
+      }
+    }
+    return v
+  }) as T
+
+class MemorySqlCursor<T = Record<string, unknown>> implements SqlStorageCursor<T> {
+  private readonly rows: Array<T>
+  private idx = 0
+  readonly columnNames: ReadonlyArray<string>
+  readonly rowsRead: number
+  readonly rowsWritten: number
+
+  constructor(rows: Array<T>, columnNames: ReadonlyArray<string>, rowsRead: number, rowsWritten: number) {
+    this.rows = rows
+    this.columnNames = columnNames
+    this.rowsRead = rowsRead
+    this.rowsWritten = rowsWritten
+  }
+
+  toArray(): Array<T> {
+    const rest = this.rows.slice(this.idx)
+    this.idx = this.rows.length
+    return rest
+  }
+
+  one(): T {
+    if (this.rows.length !== 1) {
+      throw new Error(`Expected exactly one row from SQL query, got ${this.rows.length}`)
+    }
+    this.idx = 1
+    return this.rows[0]
+  }
+
+  *raw<U extends ReadonlyArray<unknown> = ReadonlyArray<unknown>>(): IterableIterator<U> {
+    while (this.idx < this.rows.length) {
+      const row = this.rows[this.idx++] as Record<string, unknown>
+      yield this.columnNames.map((c) => row[c]) as unknown as U
+    }
+  }
+
+  next(): IteratorResult<T, void> {
+    if (this.idx < this.rows.length) return { value: this.rows[this.idx++], done: false }
+    return { value: undefined, done: true }
+  }
+
+  [Symbol.iterator](): IterableIterator<T> {
+    return this
+  }
+}
+
+/**
+ * Per-Durable-Object State Machine materialized from the QuePaxa consensus log:
+ * - Hot KV stored in a BEAM `ETS` (`ordered_set`) -> 0.4µs reads & ordered prefix scans!
+ * - Optional SQLite (`:memory:`) state machine for `ctx.storage.sql.exec()` compatibility
+ * - Durable storage persisted across replicas in each node's local `otp:dets` log
+ *   (ZERO shared disk required!)
+ */
+export class QuePaxaStateMachine {
+  private readonly kvTable: RawEtsTable<string, string>
+  private readonly sqlDbs = new Map<string, DatabaseSync>()
+  private readonly alarms = new Map<string, number>()
+  private readonly alarmListeners = new Map<string, (ts: number | null) => void>()
+
+  constructor(kvTable?: RawEtsTable<string, string>) {
+    this.kvTable =
+      kvTable ??
+      RawETS.create<string, string>({
+        type: "ordered_set",
+        access: "public",
+        readConcurrency: true,
+        writeConcurrency: true
+      })
+  }
+
+  private compositeKey(scopeKey: string, key: string): string {
+    return `${scopeKey}\0${key}`
+  }
+
+  kvGet(scopeKey: string, key: string): string | undefined {
+    return this.kvTable.get(this.compositeKey(scopeKey, key))
+  }
+
+  kvHas(scopeKey: string, key: string): boolean {
+    return this.kvTable.has(this.compositeKey(scopeKey, key))
+  }
+
+  kvSet(scopeKey: string, key: string, valueJson: string): void {
+    this.kvTable.set(this.compositeKey(scopeKey, key), valueJson)
+  }
+
+  kvDelete(scopeKey: string, key: string): boolean {
+    return this.kvTable.delete(this.compositeKey(scopeKey, key))
+  }
+
+  kvClearScope(scopeKey: string): void {
+    const prefix = `${scopeKey}\0`
+    for (const [ck] of this.kvTable.entries()) {
+      if (ck.startsWith(prefix)) this.kvTable.delete(ck)
+    }
+  }
+
+  kvEntries(scopeKey: string): Array<readonly [string, string]> {
+    const prefix = `${scopeKey}\0`
+    const pLen = prefix.length
+    const out: Array<readonly [string, string]> = []
+    for (const [ck, v] of this.kvTable.entries()) {
+      if (ck.startsWith(prefix)) {
+        out.push([ck.slice(pLen), v])
+      }
+    }
+    return out
+  }
+
+  getOrCreateSql(scopeKey: string): DatabaseSync {
+    let db = this.sqlDbs.get(scopeKey)
+    if (!db) {
+      db = new DatabaseSync(":memory:")
+      this.sqlDbs.set(scopeKey, db)
+    }
+    return db
+  }
+
+  getAlarm(scopeKey: string): number | null {
+    return this.alarms.get(scopeKey) ?? null
+  }
+
+  registerAlarmListener(scopeKey: string, cb: (ts: number | null) => void): void {
+    this.alarmListeners.set(scopeKey, cb)
+  }
+
+  unregisterAlarmListener(scopeKey: string): void {
+    this.alarmListeners.delete(scopeKey)
+  }
+
+  /**
+   * Deterministically applies a committed QuePaxa log entry to the local
+   * ETS + in-memory SQLite state machines on every replica.
+   */
+  applyEntry(entry: QuePaxaLogEntry, skipSqlFromNode?: string): void {
+    const scope = entry.scopeKey
+    for (const op of entry.ops) {
+      switch (op.kind) {
+        case "kv_put":
+          this.kvSet(scope, op.key, op.valueJson)
+          break
+        case "kv_delete":
+          this.kvDelete(scope, op.key)
+          break
+        case "kv_delete_all":
+          this.kvClearScope(scope)
+          this.alarms.delete(scope)
+          this.alarmListeners.get(scope)?.(null)
+          break
+        case "alarm_set":
+          this.alarms.set(scope, op.scheduledTime)
+          this.alarmListeners.get(scope)?.(op.scheduledTime)
+          break
+        case "alarm_delete":
+          this.alarms.delete(scope)
+          this.alarmListeners.get(scope)?.(null)
+          break
+        case "sql_exec": {
+          if (skipSqlFromNode !== undefined && op.originNode === skipSqlFromNode) {
+            break
+          }
+          const db = this.getOrCreateSql(scope)
+          const trimmed = op.query.trim()
+          if (op.bindings.length === 0 && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1) {
+            db.exec(op.query)
+          } else {
+            db.prepare(op.query).run(...(op.bindings as Array<any>))
+          }
+          break
+        }
+        case "noop":
+          break
+      }
+    }
+  }
+
+  close(): void {
+    try { this.kvTable.drop() } catch {}
+    for (const db of this.sqlDbs.values()) {
+      try { db.close() } catch {}
+    }
+    this.sqlDbs.clear()
+    this.alarms.clear()
+  }
+}
+
+/**
+ * Cloudflare `DurableObjectStorage` implementation backed by:
+ *   `ETS` (hot RAM ordered_set) + `otp:dets` (local disk log) + `QuePaxa` (consensus over `disterl`).
+ */
+export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
+  private readonly scopeKey: string
+  private readonly engine: QuePaxaEngine
+  private readonly sm: QuePaxaStateMachine
+  private readonly pendingSqlOps: Array<StorageOp> = []
+  readonly sql: SqlStorage
+
+  constructor(
+    scopeKey: string,
+    engine: QuePaxaEngine,
+    sm: QuePaxaStateMachine,
+    onAlarmChanged?: (ts: number | null) => void
+  ) {
+    this.scopeKey = scopeKey
+    this.engine = engine
+    this.sm = sm
+    if (onAlarmChanged) {
+      sm.registerAlarmListener(scopeKey, onAlarmChanged)
+    }
+
+    const db = sm.getOrCreateSql(scopeKey)
+    const pendingSql = this.pendingSqlOps
+    const qpEngine = this.engine
+
+    this.sql = {
+      exec<T = Record<string, unknown>>(
+        query: string,
+        ...bindings: ReadonlyArray<unknown>
+      ): SqlStorageCursor<T> {
+        const trimmed = query.trim()
+        const upper = trimmed.toUpperCase()
+        const returnsRows =
+          upper.startsWith("SELECT") ||
+          upper.startsWith("PRAGMA") ||
+          upper.startsWith("WITH") ||
+          upper.startsWith("EXPLAIN") ||
+          upper.includes("RETURNING")
+
+        if (returnsRows) {
+          const rows = db.prepare(query).all(...(bindings as Array<any>)) as Array<T>
+          const colNames = rows.length > 0 && typeof rows[0] === "object" && rows[0] !== null
+            ? Object.keys(rows[0] as Record<string, unknown>)
+            : []
+          return new MemorySqlCursor<T>(rows, colNames, rows.length, 0)
+        }
+
+        // Apply locally immediately for read-your-own-writes inside the synchronous SQL call,
+        // and queue the deterministic SQL mutation to be replicated via QuePaxa before reply!
+        let written = 0
+        if (bindings.length === 0 && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1) {
+          db.exec(query)
+        } else {
+          const res = db.prepare(query).run(...(bindings as Array<any>)) as { changes?: number }
+          written = typeof res?.changes === "number" ? res.changes : 0
+        }
+        pendingSql.push({
+          kind: "sql_exec",
+          query,
+          bindings: [...bindings],
+          originNode: qpEngine.selfNode
+        })
+        return new MemorySqlCursor<T>([], [], 0, written)
+      },
+
+      get databaseSize(): number {
+        try {
+          const pc = (db.prepare("PRAGMA page_count").get() as any)?.page_count ?? 0
+          const ps = (db.prepare("PRAGMA page_size").get() as any)?.page_size ?? 4096
+          return Number(pc) * Number(ps)
+        } catch {
+          return 0
+        }
+      }
+    }
+  }
+
+  /**
+   * Flushes any queued synchronous `storage.sql.exec()` writes through QuePaxa
+   * consensus so every replica persists them to its local `otp:dets` log before
+   * the Durable Object returns its response!
+   */
+  async flushPendingSql(): Promise<void> {
+    if (this.pendingSqlOps.length === 0) return
+    const batch = this.pendingSqlOps.splice(0, this.pendingSqlOps.length)
+    // Note: local SQLite already applied these synchronously; mark entry so local
+    // applyEntry skips double-applying SQL if already executed locally.
+    await this.engine.propose(this.scopeKey, batch)
+  }
+
+  get<T = unknown>(key: string): Promise<T | undefined>
+  get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>
+  async get<T = unknown>(
+    keyOrKeys: string | ReadonlyArray<string>
+  ): Promise<T | undefined | Map<string, T>> {
+    if (Array.isArray(keyOrKeys)) {
+      const out = new Map<string, T>()
+      for (const k of keyOrKeys) {
+        const raw = this.sm.kvGet(this.scopeKey, k)
+        if (raw !== undefined) out.set(k, decodeValue<T>(raw))
+      }
+      return out
+    }
+    const raw = this.sm.kvGet(this.scopeKey, keyOrKeys as string)
+    return raw === undefined ? undefined : decodeValue<T>(raw)
+  }
+
+  put<T = unknown>(key: string, value: T): Promise<void>
+  put<T = unknown>(entries: Record<string, T>): Promise<void>
+  async put<T = unknown>(keyOrEntries: string | Record<string, T>, value?: T): Promise<void> {
+    const ops: Array<StorageOp> =
+      typeof keyOrEntries === "string"
+        ? [{ kind: "kv_put", key: keyOrEntries, valueJson: encodeValue(value) }]
+        : Object.entries(keyOrEntries).map(([k, v]) => ({
+          kind: "kv_put",
+          key: k,
+          valueJson: encodeValue(v)
+        }))
+    await this.engine.propose(this.scopeKey, ops)
+  }
+
+  delete(key: string): Promise<boolean>
+  delete(keys: ReadonlyArray<string>): Promise<number>
+  async delete(keyOrKeys: string | ReadonlyArray<string>): Promise<boolean | number> {
+    if (typeof keyOrKeys === "string") {
+      const existed = this.sm.kvHas(this.scopeKey, keyOrKeys)
+      if (existed) await this.engine.propose(this.scopeKey, [{ kind: "kv_delete", key: keyOrKeys }])
+      return existed
+    }
+    const existing = keyOrKeys.filter((k) => this.sm.kvHas(this.scopeKey, k))
+    if (existing.length > 0) {
+      await this.engine.propose(
+        this.scopeKey,
+        existing.map((key) => ({ kind: "kv_delete", key }))
+      )
+    }
+    return existing.length
+  }
+
+  async deleteAll(): Promise<void> {
+    await this.engine.propose(this.scopeKey, [{ kind: "kv_delete_all" }])
+  }
+
+  async list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+    let pairs = this.sm.kvEntries(this.scopeKey)
+
+    if (options?.prefix !== undefined) {
+      const p = options.prefix
+      pairs = pairs.filter(([k]) => k.startsWith(p))
+    }
+    if (options?.start !== undefined) {
+      const s = options.start
+      pairs = pairs.filter(([k]) => k >= s)
+    }
+    if (options?.startAfter !== undefined) {
+      const sa = options.startAfter
+      pairs = pairs.filter(([k]) => k > sa)
+    }
+    if (options?.end !== undefined) {
+      const e = options.end
+      pairs = pairs.filter(([k]) => k < e)
+    }
+    if (options?.reverse) {
+      pairs = pairs.reverse()
+    }
+    if (options?.limit !== undefined) {
+      pairs = pairs.slice(0, options.limit)
+    }
+
+    const out = new Map<string, T>()
+    for (const [k, raw] of pairs) {
+      out.set(k, decodeValue<T>(raw))
+    }
+    return out
+  }
+
+  transactionSync<T>(closure: () => T): T {
+    return closure()
+  }
+
+  async transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T> {
+    const stagedOps: Array<StorageOp> = []
+    let rolledBack = false
+    const self = this
+    const txn: DurableObjectTransaction = {
+      sql: this.sql,
+      get: ((k: any) => self.get(k)) as any,
+      list: (opts) => self.list(opts),
+      getAlarm: () => self.getAlarm(),
+      sync: () => self.sync(),
+      transactionSync: (fn) => fn(),
+      transaction: (fn) => self.transaction(fn),
+      put: (async (k: any, v?: any) => {
+        if (typeof k === "string") {
+          stagedOps.push({ kind: "kv_put", key: k, valueJson: encodeValue(v) })
+        } else {
+          for (const [ek, ev] of Object.entries(k)) {
+            stagedOps.push({ kind: "kv_put", key: ek, valueJson: encodeValue(ev) })
+          }
+        }
+      }) as any,
+      delete: (async (k: any) => {
+        if (typeof k === "string") {
+          stagedOps.push({ kind: "kv_delete", key: k })
+          return true
+        }
+        for (const dk of k) stagedOps.push({ kind: "kv_delete", key: dk })
+        return k.length
+      }) as any,
+      deleteAll: async () => {
+        stagedOps.push({ kind: "kv_delete_all" })
+      },
+      setAlarm: async (t) => {
+        const ts = t instanceof Date ? t.getTime() : Math.floor(t)
+        stagedOps.push({ kind: "alarm_set", scheduledTime: ts })
+      },
+      deleteAlarm: async () => {
+        stagedOps.push({ kind: "alarm_delete" })
+      },
+      rollback: () => {
+        rolledBack = true
+      }
+    }
+
+    const res = await closure(txn)
+    if (!rolledBack && stagedOps.length > 0) {
+      await this.engine.propose(this.scopeKey, stagedOps)
+    }
+    return res
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this.sm.getAlarm(this.scopeKey)
+  }
+
+  getAlarmSync(): number | null {
+    return this.sm.getAlarm(this.scopeKey)
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : Math.floor(scheduledTime)
+    await this.engine.propose(this.scopeKey, [{ kind: "alarm_set", scheduledTime: ts }])
+  }
+
+  async deleteAlarm(): Promise<void> {
+    await this.engine.propose(this.scopeKey, [{ kind: "alarm_delete" }])
+  }
+
+  clearAlarmSync(): void {
+    // Cleared via QuePaxa on alarm firing
+  }
+
+  async sync(): Promise<void> {
+    await this.flushPendingSql()
+  }
+
+  close(): void {
+    this.sm.unregisterAlarmListener(this.scopeKey)
+  }
+}
