@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "exactOptionalPropertyTypes": false,
+    "noUncheckedIndexedAccess": false,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["node"],
+    "paths": {
+      "cloudflare:workers": ["./src/cloudflare-workers.ts"]
+    }
+  },
+  "include": ["tsbeam.d.ts", "src/**/*", "examples/**/*", "test/**/*"]
+}

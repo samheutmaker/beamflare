@@ -1,0 +1,397 @@
+import fs from "node:fs"
+import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import type {
+  DurableObjectListOptions,
+  DurableObjectStorage,
+  DurableObjectTransaction,
+  SqlStorage,
+  SqlStorageCursor
+} from "../types"
+
+// ===========================================================================
+// Structured Value Codec (JSON + Date / Uint8Array / Map / Set / undefined)
+// ===========================================================================
+
+const encodeValue = (value: unknown): string =>
+  JSON.stringify(value, (_k, v) => {
+    if (v instanceof Uint8Array) {
+      return { __bf_type: "u8", data: Buffer.from(v).toString("base64") }
+    }
+    if (v instanceof ArrayBuffer) {
+      return { __bf_type: "ab", data: Buffer.from(v).toString("base64") }
+    }
+    if (v instanceof Date) {
+      return { __bf_type: "date", iso: v.toISOString() }
+    }
+    if (v instanceof Map) {
+      return { __bf_type: "map", entries: Array.from(v.entries()) }
+    }
+    if (v instanceof Set) {
+      return { __bf_type: "set", values: Array.from(v.values()) }
+    }
+    if (typeof v === "bigint") {
+      return { __bf_type: "bigint", str: v.toString() }
+    }
+    return v
+  })
+
+const decodeValue = <T = unknown>(raw: string): T =>
+  JSON.parse(raw, (_k, v) => {
+    if (typeof v === "object" && v !== null && "__bf_type" in v) {
+      switch (v.__bf_type) {
+        case "u8":
+          return new Uint8Array(Buffer.from(v.data, "base64"))
+        case "ab": {
+          const buf = Buffer.from(v.data, "base64")
+          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+        }
+        case "date":
+          return new Date(v.iso)
+        case "map":
+          return new Map(v.entries)
+        case "set":
+          return new Set(v.values)
+        case "bigint":
+          return BigInt(v.str)
+      }
+    }
+    return v
+  }) as T
+
+// ===========================================================================
+// Cloudflare-Compatible SQLite Cursor (`ctx.storage.sql.exec(...)`)
+// ===========================================================================
+
+class BeamflareSqlCursor<T = Record<string, unknown>> implements SqlStorageCursor<T> {
+  private readonly rows: Array<T>
+  private idx = 0
+  readonly columnNames: ReadonlyArray<string>
+  readonly rowsRead: number
+  readonly rowsWritten: number
+
+  constructor(rows: Array<T>, columnNames: ReadonlyArray<string>, rowsRead: number, rowsWritten: number) {
+    this.rows = rows
+    this.columnNames = columnNames
+    this.rowsRead = rowsRead
+    this.rowsWritten = rowsWritten
+  }
+
+  toArray(): Array<T> {
+    const rest = this.rows.slice(this.idx)
+    this.idx = this.rows.length
+    return rest
+  }
+
+  one(): T {
+    if (this.rows.length !== 1) {
+      throw new Error(`Expected exactly one row from SQL query, got ${this.rows.length}`)
+    }
+    this.idx = 1
+    return this.rows[0]
+  }
+
+  *raw<U extends ReadonlyArray<unknown> = ReadonlyArray<unknown>>(): IterableIterator<U> {
+    while (this.idx < this.rows.length) {
+      const row = this.rows[this.idx++] as Record<string, unknown>
+      yield this.columnNames.map((c) => row[c]) as unknown as U
+    }
+  }
+
+  next(): IteratorResult<T, void> {
+    if (this.idx < this.rows.length) {
+      return { value: this.rows[this.idx++], done: false }
+    }
+    return { value: undefined, done: true }
+  }
+
+  [Symbol.iterator](): IterableIterator<T> {
+    return this
+  }
+}
+
+// ===========================================================================
+// Per-Durable-Object Embedded SQLite Storage (`node:sqlite` / libsqlite3 NIF)
+// ===========================================================================
+
+export class BeamflareSqliteStorage implements DurableObjectStorage {
+  private readonly db: DatabaseSync
+  private readonly onAlarmChanged?: (scheduledTime: number | null) => void
+  readonly sql: SqlStorage
+
+  constructor(
+    dbPath: string,
+    onAlarmChanged?: (scheduledTime: number | null) => void
+  ) {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+    }
+    this.db = new DatabaseSync(dbPath)
+    this.onAlarmChanged = onAlarmChanged
+
+    if (dbPath !== ":memory:") {
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL;")
+        this.db.exec("PRAGMA synchronous = NORMAL;")
+        this.db.exec("PRAGMA busy_timeout = 5000;")
+      } catch {}
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS __beamflare_kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS __beamflare_alarm (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        scheduled_time INTEGER NOT NULL
+      );
+    `)
+
+    const db = this.db
+    this.sql = {
+      exec<T = Record<string, unknown>>(
+        query: string,
+        ...bindings: ReadonlyArray<unknown>
+      ): SqlStorageCursor<T> {
+        const trimmed = query.trim()
+        // Multi-statement DDL/exec without bindings (e.g. CREATE TABLE ...; CREATE INDEX ...;)
+        if (bindings.length === 0 && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1) {
+          db.exec(query)
+          return new BeamflareSqlCursor<T>([], [], 0, 0)
+        }
+        const stmt = db.prepare(query)
+        const upper = trimmed.toUpperCase()
+        const returnsRows =
+          upper.startsWith("SELECT") ||
+          upper.startsWith("PRAGMA") ||
+          upper.startsWith("WITH") ||
+          upper.startsWith("EXPLAIN") ||
+          upper.includes("RETURNING")
+
+        if (returnsRows) {
+          const rows = stmt.all(...(bindings as Array<any>)) as Array<T>
+          const colNames = rows.length > 0 && typeof rows[0] === "object" && rows[0] !== null
+            ? Object.keys(rows[0] as Record<string, unknown>)
+            : []
+          return new BeamflareSqlCursor<T>(rows, colNames, rows.length, 0)
+        }
+
+        const res = stmt.run(...(bindings as Array<any>)) as { changes?: number }
+        const written = typeof res?.changes === "number" ? res.changes : 0
+        return new BeamflareSqlCursor<T>([], [], 0, written)
+      },
+
+      get databaseSize(): number {
+        try {
+          const pc = (db.prepare("PRAGMA page_count").get() as any)?.page_count ?? 0
+          const ps = (db.prepare("PRAGMA page_size").get() as any)?.page_size ?? 4096
+          return Number(pc) * Number(ps)
+        } catch {
+          return 0
+        }
+      }
+    }
+  }
+
+  get<T = unknown>(key: string): Promise<T | undefined>
+  get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>
+  async get<T = unknown>(
+    keyOrKeys: string | ReadonlyArray<string>
+  ): Promise<T | undefined | Map<string, T>> {
+    if (Array.isArray(keyOrKeys)) {
+      const out = new Map<string, T>()
+      const stmt = this.db.prepare("SELECT v FROM __beamflare_kv WHERE k = ?")
+      for (const k of keyOrKeys) {
+        const row = stmt.get(k) as { v: string } | undefined
+        if (row !== undefined) {
+          out.set(k, decodeValue<T>(row.v))
+        }
+      }
+      return out
+    }
+    const row = this.db.prepare("SELECT v FROM __beamflare_kv WHERE k = ?").get(keyOrKeys as string) as
+      | { v: string }
+      | undefined
+    return row === undefined ? undefined : decodeValue<T>(row.v)
+  }
+
+  put<T = unknown>(key: string, value: T): Promise<void>
+  put<T = unknown>(entries: Record<string, T>): Promise<void>
+  async put<T = unknown>(keyOrEntries: string | Record<string, T>, value?: T): Promise<void> {
+    const stmt = this.db.prepare(
+      "INSERT OR REPLACE INTO __beamflare_kv (k, v) VALUES (?, ?)"
+    )
+    if (typeof keyOrEntries === "string") {
+      stmt.run(keyOrEntries, encodeValue(value))
+      return
+    }
+    this.db.exec("BEGIN")
+    try {
+      for (const [k, v] of Object.entries(keyOrEntries)) {
+        stmt.run(k, encodeValue(v))
+      }
+      this.db.exec("COMMIT")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {}
+      throw err
+    }
+  }
+
+  delete(key: string): Promise<boolean>
+  delete(keys: ReadonlyArray<string>): Promise<number>
+  async delete(keyOrKeys: string | ReadonlyArray<string>): Promise<boolean | number> {
+    const stmt = this.db.prepare("DELETE FROM __beamflare_kv WHERE k = ?")
+    if (typeof keyOrKeys === "string") {
+      const res = stmt.run(keyOrKeys) as { changes?: number }
+      return (res?.changes ?? 0) > 0
+    }
+    let deleted = 0
+    this.db.exec("BEGIN")
+    try {
+      for (const k of keyOrKeys) {
+        const res = stmt.run(k) as { changes?: number }
+        if ((res?.changes ?? 0) > 0) deleted++
+      }
+      this.db.exec("COMMIT")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {}
+      throw err
+    }
+    return deleted
+  }
+
+  async deleteAll(): Promise<void> {
+    this.db.exec("DELETE FROM __beamflare_kv;")
+    this.db.exec("DELETE FROM __beamflare_alarm;")
+    this.onAlarmChanged?.(null)
+  }
+
+  async list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+    const clauses: Array<string> = []
+    const params: Array<any> = []
+
+    if (options?.prefix !== undefined) {
+      clauses.push("k >= ? AND k < ?")
+      params.push(options.prefix, nextPrefix(options.prefix))
+    }
+    if (options?.start !== undefined) {
+      clauses.push("k >= ?")
+      params.push(options.start)
+    }
+    if (options?.startAfter !== undefined) {
+      clauses.push("k > ?")
+      params.push(options.startAfter)
+    }
+    if (options?.end !== undefined) {
+      clauses.push("k < ?")
+      params.push(options.end)
+    }
+
+    let query = "SELECT k, v FROM __beamflare_kv"
+    if (clauses.length > 0) {
+      query += " WHERE " + clauses.join(" AND ")
+    }
+    query += options?.reverse ? " ORDER BY k DESC" : " ORDER BY k ASC"
+    if (options?.limit !== undefined) {
+      query += " LIMIT ?"
+      params.push(options.limit)
+    }
+
+    const rows = this.db.prepare(query).all(...params) as Array<{ k: string; v: string }>
+    const out = new Map<string, T>()
+    for (const r of rows) {
+      out.set(r.k, decodeValue<T>(r.v))
+    }
+    return out
+  }
+
+  transactionSync<T>(closure: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      const result = closure()
+      this.db.exec("COMMIT")
+      return result
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {}
+      throw err
+    }
+  }
+
+  async transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T> {
+    let rolledBack = false
+    const txn: DurableObjectTransaction = Object.assign(Object.create(this), {
+      rollback: () => {
+        rolledBack = true
+      }
+    })
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      const res = await closure(txn)
+      if (rolledBack) {
+        this.db.exec("ROLLBACK")
+      } else {
+        this.db.exec("COMMIT")
+      }
+      return res
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {}
+      throw err
+    }
+  }
+
+  async getAlarm(): Promise<number | null> {
+    const row = this.db
+      .prepare("SELECT scheduled_time FROM __beamflare_alarm WHERE id = 1")
+      .get() as { scheduled_time: number } | undefined
+    return row ? Number(row.scheduled_time) : null
+  }
+
+  getAlarmSync(): number | null {
+    const row = this.db
+      .prepare("SELECT scheduled_time FROM __beamflare_alarm WHERE id = 1")
+      .get() as { scheduled_time: number } | undefined
+    return row ? Number(row.scheduled_time) : null
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : Math.floor(scheduledTime)
+    this.db
+      .prepare("INSERT OR REPLACE INTO __beamflare_alarm (id, scheduled_time) VALUES (1, ?)")
+      .run(ts)
+    this.onAlarmChanged?.(ts)
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.db.exec("DELETE FROM __beamflare_alarm WHERE id = 1;")
+    this.onAlarmChanged?.(null)
+  }
+
+  clearAlarmSync(): void {
+    this.db.exec("DELETE FROM __beamflare_alarm WHERE id = 1;")
+  }
+
+  async sync(): Promise<void> {
+    // WAL writes are immediately visible to SQLite readers
+  }
+
+  close(): void {
+    try {
+      this.db.close()
+    } catch {}
+  }
+}
+
+const nextPrefix = (prefix: string): string => {
+  if (prefix.length === 0) return "\uffff"
+  const last = prefix.charCodeAt(prefix.length - 1)
+  return prefix.slice(0, -1) + String.fromCharCode(last + 1)
+}

@@ -1,0 +1,96 @@
+import { Effect } from "effect"
+import { GenServer } from "@tsbeam/effect"
+import type { SerializedRequest, SerializedResponse } from "../types"
+
+export const NODE_ROUTER_NAME = "beamflare_node_router"
+
+export type NodeRouterCall =
+  | {
+    readonly _tag: "Fetch"
+    readonly bindingName: string
+    readonly objectIdHex: string
+    readonly objectName?: string
+    readonly req: SerializedRequest
+  }
+  | {
+    readonly _tag: "Rpc"
+    readonly bindingName: string
+    readonly objectIdHex: string
+    readonly objectName?: string
+    readonly method: string
+    readonly args: ReadonlyArray<unknown>
+  }
+  | { readonly _tag: "GetInfo" }
+
+export interface NodeInfo {
+  readonly node: string
+  readonly httpHost: string
+  readonly httpPort: number
+  readonly activeObjects: number
+}
+
+export interface NodeRouterHandlers {
+  readonly handleLocalFetchSerialized: (
+    bindingName: string,
+    objectIdHex: string,
+    objectName: string | undefined,
+    req: SerializedRequest
+  ) => Promise<SerializedResponse>
+  readonly handleLocalRpc: (
+    bindingName: string,
+    objectIdHex: string,
+    objectName: string | undefined,
+    method: string,
+    args: ReadonlyArray<unknown>
+  ) => Promise<unknown>
+  readonly getNodeInfo: () => NodeInfo
+}
+
+export const NodeRouterDef = GenServer.define<
+  NodeRouterHandlers,
+  NodeRouterCall,
+  never,
+  Error,
+  never,
+  NodeRouterHandlers
+>({
+  init: (handlers) => Effect.succeed(handlers),
+
+  handleCall: (msg, _from, handlers) => {
+    switch (msg._tag) {
+      case "GetInfo":
+        return Effect.succeed(GenServer.reply(handlers.getNodeInfo(), handlers))
+
+      case "Fetch":
+        return Effect.tryPromise({
+          try: () =>
+            handlers.handleLocalFetchSerialized(
+              msg.bindingName,
+              msg.objectIdHex,
+              msg.objectName,
+              msg.req
+            ),
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
+
+      case "Rpc":
+        return Effect.tryPromise({
+          try: async () => {
+            try {
+              const value = await handlers.handleLocalRpc(
+                msg.bindingName,
+                msg.objectIdHex,
+                msg.objectName,
+                msg.method,
+                msg.args
+              )
+              return { ok: true, value }
+            } catch (err: any) {
+              return { ok: false, message: err?.message ?? String(err) }
+            }
+          },
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
+    }
+  }
+})
