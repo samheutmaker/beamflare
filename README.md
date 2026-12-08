@@ -21,13 +21,31 @@ Built on [`tsbeam`](https://github.com/ifharry/tsbeam) and [`@tsbeam/effect`](ht
 2. `examples/cloudflare-chat-demo/` — Upstream [`cloudflare/workers-chat-demo`](https://github.com/cloudflare/workers-chat-demo) (`ChatRoom` + `RateLimiter` Durable Objects, `WebSocketPair`, `acceptWebSocket`, `serializeAttachment`, `storage.list`, HTML UI).
 3. `examples/distributed-task-mesh/` — 3-node distributed production cluster showcasing SQLite counters, Durable Alarms (`setAlarm`/`alarm`), cross-node RPC, cross-node WebSocket ChatRoom, and automatic crash failover.
 
+## Deploy Any Cloudflare Worker with Official `wrangler deploy`
+
+Zero custom CLI needed — point Cloudflare's own `wrangler` CLI at your running `beamflare` cluster via `CLOUDFLARE_API_BASE_URL`:
+
+```bash
+# Terminal 1: start an empty beamflare server (or a multi-node cluster)
+npm run serve
+
+# Terminal 2: inside ANY Cloudflare Workers + Durable Objects repo
+CLOUDFLARE_API_BASE_URL=http://127.0.0.1:8787/client/v4 \
+CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000000 \
+CLOUDFLARE_API_TOKEN=beamflare \
+npx wrangler deploy
+```
+
+`beamflare` parses `wrangler`'s multipart upload (`metadata` + bundled ES modules), compiles it live to OTP 29 `.beam` bytecode via `tsbeam build`, hot-loads it via `HotReload`, and replicates the `.beam` modules to every peer node in your BEAM cluster with zero downtime.
+
 ## Quickstart
 
 ```bash
 npm install
 npm run typecheck       # strict TypeScript check (0 errors)
-npm test                # 4/4 single-node + upstream Cloudflare DO tests
-npm run test:cluster    # 5/5 3-node disterl cluster + WS + SIGKILL failover E2E tests
+npm test                # 5/5 single-node + QuePaxa + upstream Cloudflare DO tests
+npm run test:cluster    # 5/5 3-node QuePaxa + DETS + WS + zero-shared-disk SIGKILL failover
+npm run test:wrangler   # Official `wrangler deploy` v1 + v2 zero-downtime deploy across 2 BEAM nodes
 npm run demo:chat       # run Cloudflare's Edge Chat app on http://127.0.0.1:8788
 npm run demo:cluster    # launch a 3-node local cluster on :8781, :8782, :8783
 ```

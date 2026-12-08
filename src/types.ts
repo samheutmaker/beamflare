@@ -135,10 +135,10 @@ export interface BeamflareConfig {
    * - `"sqlite"`: Per-DO embedded SQLite file via `node:sqlite`.
    */
   readonly storageEngine?: "quepaxa" | "sqlite"
-  /** Worker default export `{ fetch(req, env, ctx) }` */
-  readonly worker: WorkerHandler<any>
-  /** Registered Durable Object bindings */
-  readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
+  /** Worker default export `{ fetch(req, env, ctx) }` (optional — can be deployed live via `wrangler deploy`) */
+  readonly worker?: WorkerHandler<any>
+  /** Registered Durable Object bindings (optional — can be deployed live via `wrangler deploy`) */
+  readonly durableObjects?: ReadonlyArray<DurableObjectBindingConfig>
   /** Extra plain env bindings (vars, secrets, etc.) */
   readonly vars?: Record<string, unknown>
   /** Cluster topology configuration for multi-node networking */

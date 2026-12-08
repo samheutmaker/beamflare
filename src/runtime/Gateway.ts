@@ -1,4 +1,5 @@
 import net from "node:net"
+import { handleWranglerApiRequest, type WranglerDeployCallbacks } from "../api/WranglerApi"
 import type { ExecutionContext, WorkerHandler } from "../types"
 import { computeAcceptKey } from "../ws/rfc6455"
 import type { BeamflareWebSocket } from "../ws/WebSocketPair"
@@ -6,8 +7,11 @@ import type { BeamflareWebSocket } from "../ws/WebSocketPair"
 export interface GatewayOptions {
   readonly host: string
   readonly port: number
-  readonly worker: WorkerHandler<any>
-  readonly env: Record<string, unknown>
+  readonly getWorker: (scriptName?: string) => {
+    readonly worker: WorkerHandler<any>
+    readonly env: Record<string, unknown>
+  } | undefined
+  readonly wranglerCallbacks?: WranglerDeployCallbacks
   readonly getStatus: () => Record<string, unknown>
   readonly onRequest: () => void
 }
@@ -148,8 +152,61 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             return
           }
 
+          // Built-in Cloudflare Workers v4 API (`CLOUDFLARE_API_BASE_URL=http://host:port/client/v4 wrangler deploy`)
+          const urlPathname = parsed.rawPath.split("?")[0]
+          if (
+            options.wranglerCallbacks &&
+            (urlPathname.startsWith("/client/v4/") || urlPathname.startsWith("/accounts/"))
+          ) {
+            const apiRes = await handleWranglerApiRequest(
+              parsed.method,
+              urlPathname,
+              parsed.headers["content-type"] || "",
+              body,
+              options.wranglerCallbacks
+            )
+            if (apiRes !== null) {
+              const apiBody = Buffer.from(await apiRes.arrayBuffer())
+              const st = apiRes.status || 200
+              socket.write(
+                `HTTP/1.1 ${st} ${STATUS_TEXTS[st] || "OK"}\r\n` +
+                `Content-Type: application/json\r\n` +
+                `Content-Length: ${apiBody.length}\r\n` +
+                `Connection: close\r\n\r\n`
+              )
+              socket.end(apiBody)
+              upgraded = true
+              return
+            }
+          }
+
           options.onRequest()
 
+          // Resolve target Worker: `/__worker/:scriptName/...` or default active worker
+          let targetScript: string | undefined
+          let effectivePath = parsed.rawPath
+          const workerRouteMatch = parsed.rawPath.match(/^\/__worker\/([^/?]+)(\/.*)?$/)
+          if (workerRouteMatch) {
+            targetScript = decodeURIComponent(workerRouteMatch[1])
+            effectivePath = workerRouteMatch[2] || "/"
+          }
+          const active = options.getWorker(targetScript)
+          if (!active) {
+            const msg = Buffer.from(
+              "No Worker deployed yet. Deploy with: CLOUDFLARE_API_BASE_URL=http://" +
+                hostHeader +
+                "/client/v4 CLOUDFLARE_ACCOUNT_ID=beamflare CLOUDFLARE_API_TOKEN=beamflare npx wrangler deploy\n",
+              "utf8"
+            )
+            socket.write(
+              `HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${msg.length}\r\nConnection: close\r\n\r\n`
+            )
+            socket.end(msg)
+            upgraded = true
+            return
+          }
+
+          const effectiveUrl = `http://${hostHeader}${effectivePath}`
           const reqHeaders = new Headers()
           for (const [k, v] of parsed.headerEntries) {
             reqHeaders.append(k, v)
@@ -158,7 +215,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             reqHeaders.set("cf-connecting-ip", socket.remoteAddress || "127.0.0.1")
           }
 
-          const request = new Request(fullUrl, {
+          const request = new Request(effectiveUrl, {
             method: parsed.method,
             headers: reqHeaders,
             body: body && parsed.method !== "GET" && parsed.method !== "HEAD" ? new Uint8Array(body) : undefined
@@ -171,7 +228,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             passThroughOnException() {}
           }
 
-          const response = await options.worker.fetch(request, options.env, ctx)
+          const response = await active.worker.fetch(request, active.env, ctx)
 
           // Case 1: Cross-node WebSocket proxy (owner Durable Object lives on a remote BEAM node)
           const proxyTarget = (response as any).__beamflareProxy as

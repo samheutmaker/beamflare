@@ -1,11 +1,16 @@
+import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { Context, Effect, Layer, type Scope } from "effect"
 import { BeamRuntime, Cluster, DynamicSupervisor, ETS, GenServer } from "@tsbeam/effect"
+import { HotReload as RawHotReload } from "tsbeam"
+import type { DeployedScriptRecord, WranglerDeployCallbacks } from "../api/WranglerApi"
 import {
   NODE_ROUTER_NAME,
   NodeRouterDef,
   type NodeInfo,
-  type NodeRouterCall
+  type NodeRouterCall,
+  type RemoteDeployPayload
 } from "../cluster/NodeRouter"
 import { ownerFor } from "../cluster/ShardRing"
 import { DetsLog } from "../consensus/DetsLog"
@@ -109,14 +114,19 @@ export const start = (
       Effect.mapError((e) => new Error(e.message))
     )
 
+    const initialBindings = config.durableObjects ?? []
     const bindingsByName = new Map<string, DurableObjectBindingConfig>()
-    for (const b of config.durableObjects) {
+    for (const b of initialBindings) {
       bindingsByName.set(b.name, b)
     }
 
-    // Map "<bindingName>:<idHex>" -> registered local GenServer name ("bf_do:<bindingName>:<idHex>")
+    // Map "<bindingName>:<idHex>" -> registered local GenServer name ("bf_do_<nonce>_<binding>_<hex>")
     const localActors = new Map<string, string>()
     const env: Record<string, unknown> = { ...(config.vars ?? {}) }
+    const deployedScripts = new Map<string, DeployedScriptRecord>()
+    let activeWorker: { readonly worker: NonNullable<BeamflareConfig["worker"]>; readonly env: Record<string, unknown> } | undefined =
+      config.worker ? { worker: config.worker, env } : undefined
+    let activeScriptName: string | undefined = undefined
     const selfNode = yield* Cluster.self
     let boundPort = requestedPort
     const instanceNonce = Math.random().toString(36).slice(2, 8)
@@ -267,8 +277,96 @@ export const start = (
       }
     }
 
-    for (const b of config.durableObjects) {
+    for (const b of initialBindings) {
       env[b.name] = createNamespace(b.name, dispatcher)
+    }
+
+    const activateDeployedRecord = async (record: DeployedScriptRecord): Promise<void> => {
+      // Stop any running local actors whose DO binding class was upgraded so they pick up the new .beam code cleanly
+      for (const b of record.durableObjects) {
+        bindingsByName.set(b.name, b)
+        env[b.name] = createNamespace(b.name, dispatcher)
+        const prefix = `${b.name}:`
+        for (const [key, actorName] of [...localActors.entries()]) {
+          if (key.startsWith(prefix)) {
+            localActors.delete(key)
+            await Effect.runPromise(GenServer.stopServer(actorName).pipe(Effect.ignore))
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(record.vars)) {
+        env[k] = v
+      }
+      deployedScripts.set(record.scriptName, record)
+      activeScriptName = record.scriptName
+      activeWorker = { worker: record.worker, env }
+    }
+
+    const handleRemoteDeploy = async (payload: RemoteDeployPayload): Promise<void> => {
+      const stageBeamDir = path.join(
+        os.tmpdir(),
+        "beamflare-deploys",
+        `peer_${payload.scriptName}_v${payload.version}_${Date.now()}`
+      )
+      fs.mkdirSync(stageBeamDir, { recursive: true })
+      for (const f of payload.beamFiles) {
+        fs.writeFileSync(path.join(stageBeamDir, f.name), Buffer.from(f.bytesBase64, "base64"))
+      }
+      RawHotReload.upgradeFromDir(stageBeamDir)
+      const modExports: Record<string, any> = await import(payload.entryModAtom)
+      const durableObjects: Array<DurableObjectBindingConfig> = payload.doBindingSpecs.map((spec) => ({
+        name: spec.name,
+        className: spec.className,
+        constructor: modExports[spec.className]
+      }))
+      await activateDeployedRecord({
+        scriptName: payload.scriptName,
+        version: payload.version,
+        etag: payload.etag,
+        deploymentId: payload.deploymentId,
+        mainModule: payload.mainModule,
+        worker: modExports.default,
+        durableObjects,
+        vars: payload.vars,
+        beamDir: stageBeamDir,
+        beamFiles: payload.beamFiles,
+        entryModAtom: payload.entryModAtom,
+        deployedAt: Date.now()
+      })
+    }
+
+    const wranglerCallbacks: WranglerDeployCallbacks = {
+      onDeployed: async (record) => {
+        await activateDeployedRecord(record)
+        // Replicate compiled .beam bundle to all live peer nodes in the BEAM cluster!
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          const payload: RemoteDeployPayload = {
+            scriptName: record.scriptName,
+            version: record.version,
+            etag: record.etag,
+            deploymentId: record.deploymentId,
+            mainModule: record.mainModule,
+            entryModAtom: record.entryModAtom,
+            beamFiles: record.beamFiles,
+            doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
+            vars: record.vars
+          }
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "DeployBundle", payload } as NodeRouterCall,
+                  { timeout: "15 seconds" }
+                )
+              )
+            )
+          )
+        }
+      },
+      getDeployed: (scriptName) => deployedScripts.get(scriptName),
+      listDeployed: () => [...deployedScripts.values()]
     }
 
     // 3. Register cross-node `beamflare_node_router` GenServer (for disterl calls from peers)
@@ -278,6 +376,7 @@ export const start = (
         handleLocalFetchSerialized: fetchLocalSerialized,
         handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
           rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
+        handleRemoteDeploy,
         getNodeInfo: () => ({
           node: selfNode,
           httpHost: advertiseHost,
@@ -298,11 +397,18 @@ export const start = (
         httpPort: boundPort,
         storageEngine,
         quepaxa: quepaxaCtx ? quepaxaCtx.engine.getStats() : null,
+        activeScript: activeScriptName ?? null,
+        deployedScripts: [...deployedScripts.values()].map((s) => ({
+          name: s.scriptName,
+          version: s.version,
+          etag: s.etag,
+          durableObjects: s.durableObjects.map((d) => `${d.name}:${d.className}`)
+        })),
         activeObjects: localActors.size,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
         totalRequests: metrics.raw.get("total_requests") ?? 0,
         remoteHops: metrics.raw.get("remote_hops") ?? 0,
-        bindings: config.durableObjects.map((b) => ({ name: b.name, className: b.className }))
+        bindings: [...bindingsByName.values()].map((b) => ({ name: b.name, className: b.className }))
       }
     }
 
@@ -313,8 +419,14 @@ export const start = (
           startGateway({
             host,
             port: requestedPort,
-            worker: config.worker,
-            env,
+            getWorker: (scriptName) => {
+              if (scriptName) {
+                const rec = deployedScripts.get(scriptName)
+                return rec ? { worker: rec.worker, env } : undefined
+              }
+              return activeWorker
+            },
+            wranglerCallbacks,
             getStatus,
             onRequest: () => {
               try {
@@ -330,6 +442,9 @@ export const start = (
     boundPort = gateway.port
 
     const directFetch = async (requestOrUrl: Request | string, init?: RequestInit): Promise<Response> => {
+      if (!activeWorker) {
+        return new Response("No Worker deployed", { status: 404 })
+      }
       const req = typeof requestOrUrl === "string"
         ? new Request(requestOrUrl.startsWith("http") ? requestOrUrl : `http://${host}:${boundPort}${requestOrUrl}`, init)
         : requestOrUrl
@@ -339,7 +454,7 @@ export const start = (
         },
         passThroughOnException() {}
       }
-      return await config.worker.fetch(req, env, ctx)
+      return await activeWorker.worker.fetch(req, activeWorker.env, ctx)
     }
 
     return {
@@ -373,7 +488,7 @@ export const serve = (config: BeamflareConfig): void => {
     Effect.gen(function*() {
       const instance = yield* start(config)
       console.log(
-        `[beamflare] listening on ${instance.url} (node=${instance.node}, bindings=${config.durableObjects.map((b) => b.name).join(",")})`
+        `[beamflare] listening on ${instance.url} (node=${instance.node}, storage=${instance.storageEngine}, bindings=${(config.durableObjects ?? []).map((b) => b.name).join(",") || "ready for wrangler deploy"})`
       )
       yield* Effect.never
     })

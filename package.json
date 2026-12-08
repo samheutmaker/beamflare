@@ -10,8 +10,10 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "serve": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime tsbeam src/server.ts",
     "test": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime tsbeam test/unit.ts",
     "test:cluster": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/cluster-e2e.mjs",
+    "test:wrangler": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/wrangler-e2e.mjs",
     "demo:chat": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime tsbeam examples/cloudflare-chat-demo/run.ts",
     "demo:hello": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime tsbeam examples/cloudflare-hello-world-do/run.ts",
     "demo:cluster": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node examples/distributed-task-mesh/launch-cluster.mjs"

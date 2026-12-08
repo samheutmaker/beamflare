@@ -4,6 +4,18 @@ import type { SerializedRequest, SerializedResponse } from "../types"
 
 export const NODE_ROUTER_NAME = "beamflare_node_router"
 
+export interface RemoteDeployPayload {
+  readonly scriptName: string
+  readonly version: number
+  readonly etag: string
+  readonly deploymentId: string
+  readonly mainModule: string
+  readonly entryModAtom: string
+  readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
+  readonly doBindingSpecs: ReadonlyArray<{ readonly name: string; readonly className: string }>
+  readonly vars: Record<string, unknown>
+}
+
 export type NodeRouterCall =
   | {
     readonly _tag: "Fetch"
@@ -20,6 +32,7 @@ export type NodeRouterCall =
     readonly method: string
     readonly args: ReadonlyArray<unknown>
   }
+  | { readonly _tag: "DeployBundle"; readonly payload: RemoteDeployPayload }
   | { readonly _tag: "GetInfo" }
 
 export interface NodeInfo {
@@ -43,6 +56,7 @@ export interface NodeRouterHandlers {
     method: string,
     args: ReadonlyArray<unknown>
   ) => Promise<unknown>
+  readonly handleRemoteDeploy?: (payload: RemoteDeployPayload) => Promise<void>
   readonly getNodeInfo: () => NodeInfo
 }
 
@@ -70,6 +84,17 @@ export const NodeRouterDef = GenServer.define<
               msg.objectName,
               msg.req
             ),
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
+
+      case "DeployBundle":
+        return Effect.tryPromise({
+          try: async () => {
+            if (handlers.handleRemoteDeploy) {
+              await handlers.handleRemoteDeploy(msg.payload)
+            }
+            return { ok: true }
+          },
           catch: (e) => (e instanceof Error ? e : new Error(String(e)))
         }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
 
