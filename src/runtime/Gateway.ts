@@ -52,7 +52,7 @@ interface ParsedHttpHead {
 
 const VALID_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 const MAX_HEADER_BYTES = 64 * 1024
-const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024
 
 const parseHttpHead = (buf: Buffer): ParsedHttpHead | "invalid" | null => {
   const sep = buf.indexOf("\r\n\r\n")
@@ -158,55 +158,77 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
     const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
 
     const server = net.createServer((socket: net.Socket) => {
-      let buf = Buffer.alloc(0)
+      let chunks: Array<Buffer> = []
+      let totalBytes = 0
+      let cachedHead: ParsedHttpHead | null = null
       let upgraded = false
       let processing = false
 
+      const coalesce = (): Buffer => {
+        if (chunks.length === 0) return Buffer.alloc(0)
+        if (chunks.length === 1) return chunks[0]
+        const joined = Buffer.concat(chunks, totalBytes)
+        chunks = [joined]
+        return joined
+      }
+
       try {
         socket.setTimeout(30_000, () => {
-          if (!upgraded && !socket.destroyed) socket.destroy()
+          if (!upgraded && !processing && !socket.destroyed) socket.destroy()
         })
       } catch {}
 
       const tryHandle = async () => {
         if (upgraded || processing) return
-        const parsed = parseHttpHead(buf)
-        if (parsed === "invalid") {
-          const status = buf.length > MAX_HEADER_BYTES ? 431 : 400
-          sendHttp(socket, status, "text/plain", Buffer.from(STATUS_TEXTS[status] || "Bad Request", "utf8"))
-          upgraded = true
-          return
-        }
-        if (!parsed) return
-
-        if (parsed.contentLength > maxBodyBytes) {
-          sendHttp(socket, 413, "text/plain", Buffer.from("Payload Too Large", "utf8"))
-          upgraded = true
-          return
-        }
-
-        let body: Buffer | null = null
-        let totalConsumed = parsed.rawHeadEnd
-
-        if (parsed.isChunked) {
-          if (buf.length - parsed.rawHeadEnd > maxBodyBytes) {
+        if (!cachedHead) {
+          const headBuf = coalesce()
+          const parsed = parseHttpHead(headBuf)
+          if (parsed === "invalid") {
+            const status = headBuf.length > MAX_HEADER_BYTES ? 431 : 400
+            sendHttp(socket, status, "text/plain", Buffer.from(STATUS_TEXTS[status] || "Bad Request", "utf8"))
+            upgraded = true
+            return
+          }
+          if (!parsed) return
+          if (parsed.contentLength > maxBodyBytes) {
             sendHttp(socket, 413, "text/plain", Buffer.from("Payload Too Large", "utf8"))
             upgraded = true
             return
           }
+          cachedHead = parsed
+        }
+
+        const parsed = cachedHead
+        let body: Buffer | null = null
+        let totalConsumed = parsed.rawHeadEnd
+        let buf: Buffer
+
+        if (parsed.isChunked) {
+          if (totalBytes - parsed.rawHeadEnd > maxBodyBytes) {
+            sendHttp(socket, 413, "text/plain", Buffer.from("Payload Too Large", "utf8"))
+            upgraded = true
+            return
+          }
+          buf = coalesce()
           const decoded = decodeChunkedBody(buf.subarray(parsed.rawHeadEnd))
           if (!decoded) return
           body = decoded.body
           totalConsumed = parsed.rawHeadEnd + decoded.consumed
         } else if (parsed.contentLength > 0) {
-          if (buf.length < parsed.rawHeadEnd + parsed.contentLength) return
+          if (totalBytes < parsed.rawHeadEnd + parsed.contentLength) return
+          buf = coalesce()
           body = Buffer.from(buf.subarray(parsed.rawHeadEnd, parsed.rawHeadEnd + parsed.contentLength))
           totalConsumed = parsed.rawHeadEnd + parsed.contentLength
+        } else {
+          buf = coalesce()
         }
 
-        const rawRequestPacket = Buffer.from(buf.subarray(0, totalConsumed))
-        const leftover = Buffer.from(buf.subarray(totalConsumed))
-        buf = leftover
+        const isWsUpgrade = (parsed.headers["upgrade"] || "").toLowerCase() === "websocket"
+        const rawRequestPacket = isWsUpgrade ? Buffer.from(buf.subarray(0, totalConsumed)) : Buffer.alloc(0)
+        const leftover = totalConsumed < buf.length ? Buffer.from(buf.subarray(totalConsumed)) : Buffer.alloc(0)
+        chunks = leftover.length > 0 ? [leftover] : []
+        totalBytes = leftover.length
+        cachedHead = null
         processing = true
 
         try {
@@ -591,7 +613,9 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
 
       socket.on("data", (chunk: Buffer) => {
         if (upgraded) return
-        buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk])
+        const copy = Buffer.from(chunk)
+        chunks.push(copy)
+        totalBytes += copy.length
         void tryHandle()
       })
 

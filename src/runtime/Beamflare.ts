@@ -4,7 +4,20 @@ import path from "node:path"
 import { Context, Effect, Layer, type Scope } from "effect"
 import { BeamRuntime, Cluster, DynamicSupervisor, ETS, GenServer } from "@tsbeam/effect"
 import { HotReload as RawHotReload } from "tsbeam"
-import type { DeployedScriptRecord, WranglerDeployCallbacks } from "../api/WranglerApi"
+import {
+  OTEL_GLOBAL_SYM,
+  wrapWorkerWithIsolatedOtel,
+  type DeployedScriptRecord,
+  type ExtraBindingSpec,
+  type WranglerDeployCallbacks
+} from "../api/WranglerApi"
+import {
+  createAnalyticsEngineBinding,
+  createKVNamespaceBinding,
+  createR2BucketBinding,
+  createRateLimitBinding,
+  createServiceBinding
+} from "../bindings/CloudflareBindings"
 import {
   NODE_ROUTER_NAME,
   NodeRouterDef,
@@ -365,12 +378,72 @@ export const start = (
     for (const b of initialBindings) {
       env[b.name] = createNamespace(b.name, dispatcher)
     }
+    ;(globalThis as any).__beamflare_env = env
+
+    const scriptSecrets = new Map<string, Record<string, string>>()
+    const scriptEnvs = new Map<string, Record<string, unknown>>()
+
+    const materializeExtraBinding = (spec: ExtraBindingSpec): unknown => {
+      switch (spec.type) {
+        case "ratelimit":
+          return createRateLimitBinding(spec.limit ?? 300, spec.period ?? 60)
+        case "analytics_engine":
+          return createAnalyticsEngineBinding(spec.dataset ?? spec.name)
+        case "service":
+          return createServiceBinding(spec.service ?? spec.name, (svcName) => {
+            const target = deployedScripts.get(svcName)
+            if (!target) return undefined
+            return { worker: target.worker, env: scriptEnvs.get(svcName) ?? env }
+          })
+        case "version_metadata":
+          return { id: instanceNonce, tag: "", timestamp: new Date().toISOString() }
+        case "kv_namespace":
+          return createKVNamespaceBinding()
+        case "r2_bucket":
+          return createR2BucketBinding()
+        case "hyperdrive": {
+          const urlStr =
+            process.env[`HYPERDRIVE_${spec.name}_URL`] ||
+            process.env.DATABASE_URL ||
+            "postgres://postgres:postgres@127.0.0.1:5432/postgres"
+          let parsed: URL
+          try {
+            parsed = new URL(urlStr)
+          } catch {
+            parsed = new URL("postgres://postgres:postgres@127.0.0.1:5432/postgres")
+          }
+          return {
+            connectionString: parsed.toString(),
+            host: parsed.hostname,
+            port: parsed.port ? Number(parsed.port) : 5432,
+            user: decodeURIComponent(parsed.username || "postgres"),
+            password: decodeURIComponent(parsed.password || "postgres"),
+            database: parsed.pathname.replace(/^\//, "") || "postgres"
+          }
+        }
+      }
+    }
 
     const activateDeployedRecord = async (record: DeployedScriptRecord): Promise<void> => {
+      const versionMeta = {
+        id: record.deploymentId,
+        tag: `v${record.version}`,
+        timestamp: new Date(record.deployedAt).toISOString()
+      }
+      env.CF_VERSION_METADATA = versionMeta
+      const targetEnv: Record<string, unknown> = {
+        CF_VERSION_METADATA: versionMeta,
+        ...(config.vars ?? {}),
+        ...(scriptSecrets.get(record.scriptName) ?? {}),
+        ...record.vars
+      }
+
       // Stop any running local actors whose DO binding class was upgraded so they pick up the new .beam code cleanly
       for (const b of record.durableObjects) {
         bindingsByName.set(b.name, b)
-        env[b.name] = createNamespace(b.name, dispatcher)
+        const ns = createNamespace(b.name, dispatcher)
+        env[b.name] = ns
+        targetEnv[b.name] = ns
         const prefix = `${b.name}:`
         for (const [key, actorName] of localActors.raw.entries()) {
           if (key.startsWith(prefix)) {
@@ -380,12 +453,25 @@ export const start = (
           }
         }
       }
+
+      for (const extra of record.extraBindings ?? []) {
+        const val = materializeExtraBinding(extra)
+        env[extra.name] = val
+        targetEnv[extra.name] = val
+      }
+
       for (const [k, v] of Object.entries(record.vars)) {
         env[k] = v
       }
+      for (const [k, v] of Object.entries(scriptSecrets.get(record.scriptName) ?? {})) {
+        env[k] = v
+      }
+
+      scriptEnvs.set(record.scriptName, targetEnv)
       deployedScripts.set(record.scriptName, record)
       activeScriptName = record.scriptName
-      activeWorker = { scriptName: record.scriptName, worker: record.worker, env }
+      activeWorker = { scriptName: record.scriptName, worker: record.worker, env: targetEnv }
+      ;(globalThis as any).__beamflare_env = env
     }
 
     const handleRemoteDeploy = async (payload: RemoteDeployPayload): Promise<void> => {
@@ -399,20 +485,40 @@ export const start = (
         fs.writeFileSync(path.join(stageBeamDir, f.name), Buffer.from(f.bytesBase64, "base64"))
       }
       RawHotReload.upgradeFromDir(stageBeamDir)
-      const modExports: Record<string, any> = await import(payload.entryModAtom)
+      const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
+      const isolatedOtel: Record<string, unknown> = {}
+      ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+      let modExports: Record<string, any>
+      try {
+        modExports = await import(payload.entryModAtom)
+      } finally {
+        ;(globalThis as any)[OTEL_GLOBAL_SYM] = prevOtel
+      }
       const durableObjects: Array<DurableObjectBindingConfig> = payload.doBindingSpecs.map((spec) => ({
         name: spec.name,
         className: spec.className,
         constructor: modExports[spec.className]
       }))
+      const rawDefault = modExports.default
+      const baseWorker =
+        typeof rawDefault?.fetch === "function"
+          ? rawDefault
+          : {
+              fetch: async () =>
+                new Response(JSON.stringify({ ok: true, script: payload.scriptName }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" }
+                })
+            }
       await activateDeployedRecord({
         scriptName: payload.scriptName,
         version: payload.version,
         etag: payload.etag,
         deploymentId: payload.deploymentId,
         mainModule: payload.mainModule,
-        worker: modExports.default,
+        worker: wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel),
         durableObjects,
+        extraBindings: (payload.extraBindings ?? []) as ReadonlyArray<ExtraBindingSpec>,
         vars: payload.vars,
         beamDir: stageBeamDir,
         beamFiles: payload.beamFiles,
@@ -446,6 +552,7 @@ export const start = (
             entryModAtom: record.entryModAtom,
             beamFiles: record.beamFiles,
             doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
+            extraBindings: record.extraBindings,
             vars: record.vars
           }
           await Promise.allSettled(
@@ -461,6 +568,24 @@ export const start = (
           )
         }
       },
+      onSecretPut: async (scriptName, name, value) => {
+        let bag = scriptSecrets.get(scriptName)
+        if (!bag) {
+          bag = {}
+          scriptSecrets.set(scriptName, bag)
+        }
+        bag[name] = value
+        env[name] = value
+        const existingEnv = scriptEnvs.get(scriptName)
+        if (existingEnv) existingEnv[name] = value
+      },
+      onSecretDelete: async (scriptName, name) => {
+        const bag = scriptSecrets.get(scriptName)
+        if (bag) delete bag[name]
+        const existingEnv = scriptEnvs.get(scriptName)
+        if (existingEnv) delete existingEnv[name]
+      },
+      listSecrets: (scriptName) => Object.keys(scriptSecrets.get(scriptName) ?? {}),
       getDeployed: (scriptName) => deployedScripts.get(scriptName),
       listDeployed: () => [...deployedScripts.values()],
       getTailWsUrl: (tailId) => `ws://${advertiseHost}:${boundPort}/__beamflare/tail/${tailId}`
@@ -567,7 +692,9 @@ export const start = (
             getWorker: (scriptName) => {
               if (scriptName) {
                 const rec = deployedScripts.get(scriptName)
-                return rec ? { scriptName: rec.scriptName, worker: rec.worker, env } : undefined
+                return rec
+                  ? { scriptName: rec.scriptName, worker: rec.worker, env: scriptEnvs.get(scriptName) ?? env }
+                  : undefined
               }
               return activeWorker
             },

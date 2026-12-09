@@ -19,6 +19,7 @@
     "test:load": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/load-bench.mjs",
     "test:wrangler": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/wrangler-e2e.mjs",
     "test:obs": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/observability-e2e.mjs",
+    "test:inference": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/inference-migration-e2e.mjs",
     "test:all": "npm run typecheck && npm test && npm run test:spec && npm run test:security && npm run test:cluster && npm run test:chaos && npm run test:wrangler && npm run test:obs && npm run test:load",
     "demo:chat": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime tsbeam examples/cloudflare-chat-demo/run.ts",
     "demo:hello": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime tsbeam examples/cloudflare-hello-world-do/run.ts",

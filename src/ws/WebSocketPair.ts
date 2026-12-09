@@ -1,4 +1,5 @@
 import type net from "node:net"
+import { createCachesGlobal } from "../bindings/CloudflareBindings"
 import type { CFWebSocket } from "../types"
 import {
   encodeCloseFrame,
@@ -248,6 +249,163 @@ export const installCloudflareGlobals = (): void => {
   globalsInstalled = true
 
   ;(globalThis as any).WebSocketPair = BeamflareWebSocketPair
+  if (typeof (globalThis as any).self === "undefined") {
+    ;(globalThis as any).self = globalThis
+  }
+  if (typeof (globalThis as any).caches === "undefined") {
+    ;(globalThis as any).caches = createCachesGlobal()
+  }
+  if (typeof (globalThis as any).scheduler === "undefined") {
+    ;(globalThis as any).scheduler = {
+      wait(ms: number): Promise<void> {
+        return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
+      }
+    }
+  }
+  if (typeof (globalThis as any).Intl === "undefined") {
+    ;(globalThis as any).Intl = {
+      DateTimeFormat: class DateTimeFormat {
+        private readonly locale: string
+        private readonly options: Record<string, unknown>
+        constructor(locale?: string | ReadonlyArray<string>, options?: Record<string, unknown>) {
+          this.locale = Array.isArray(locale) ? String(locale[0] ?? "en-US") : String(locale ?? "en-US")
+          this.options = options ?? {}
+        }
+        format(d?: Date | number): string {
+          const dt = d instanceof Date ? d : d !== undefined ? new Date(d) : new Date()
+          return dt.toISOString()
+        }
+        resolvedOptions() {
+          return {
+            locale: this.locale,
+            calendar: "gregory",
+            numberingSystem: "latn",
+            timeZone: (this.options.timeZone as string) || "UTC"
+          }
+        }
+      },
+      NumberFormat: class NumberFormat {
+        private readonly locale: string
+        private readonly options: Record<string, unknown>
+        constructor(locale?: string | ReadonlyArray<string>, options?: Record<string, unknown>) {
+          this.locale = Array.isArray(locale) ? String(locale[0] ?? "en-US") : String(locale ?? "en-US")
+          this.options = options ?? {}
+        }
+        format(n: number): string {
+          return String(n)
+        }
+        resolvedOptions() {
+          return { locale: this.locale, ...this.options }
+        }
+      },
+      Collator: class Collator {
+        compare(a: string, b: string): number {
+          return a < b ? -1 : a > b ? 1 : 0
+        }
+        resolvedOptions() {
+          return { locale: "en-US" }
+        }
+      },
+      PluralRules: class PluralRules {
+        select(n: number): string {
+          return n === 1 ? "one" : "other"
+        }
+      },
+      ListFormat: class ListFormat {
+        format(list: Iterable<string>): string {
+          return Array.from(list).join(", ")
+        }
+      },
+      RelativeTimeFormat: class RelativeTimeFormat {
+        format(value: number, unit: string): string {
+          return `${value} ${unit}`
+        }
+      },
+      Segmenter: class Segmenter {
+        segment(input: string) {
+          return Array.from(input).map((segment, index) => ({ segment, index, input }))
+        }
+      }
+    }
+  }
+
+  // ES2024 §23.2.3.32 get %TypedArray%.prototype[Symbol.toStringTag] (used by safe-stable-stringify / winston)
+  try {
+    const taProto = Object.getPrototypeOf(Object.getPrototypeOf(new Int8Array(0)))
+    if (taProto && !Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag)) {
+      Object.defineProperty(taProto, Symbol.toStringTag, {
+        configurable: true,
+        enumerable: false,
+        get() {
+          if (ArrayBuffer.isView(this) && !(this instanceof DataView)) {
+            return (this as any).constructor?.name ?? "TypedArray"
+          }
+          return undefined
+        }
+      })
+    }
+  } catch {}
+  const objProto = Object.prototype as any
+  if (typeof objProto.__defineGetter__ !== "function") {
+    Object.defineProperty(objProto, "__defineGetter__", {
+      configurable: true,
+      writable: true,
+      value(prop: PropertyKey, getter: () => unknown) {
+        const existing = Object.getOwnPropertyDescriptor(this, prop)
+        Object.defineProperty(this, prop, {
+          configurable: true,
+          enumerable: existing?.enumerable ?? true,
+          get: getter,
+          set: existing?.set
+        })
+      }
+    })
+  }
+  if (typeof objProto.__defineSetter__ !== "function") {
+    Object.defineProperty(objProto, "__defineSetter__", {
+      configurable: true,
+      writable: true,
+      value(prop: PropertyKey, setter: (v: unknown) => void) {
+        const existing = Object.getOwnPropertyDescriptor(this, prop)
+        Object.defineProperty(this, prop, {
+          configurable: true,
+          enumerable: existing?.enumerable ?? true,
+          get: existing?.get,
+          set: setter
+        })
+      }
+    })
+  }
+  if (typeof objProto.__lookupGetter__ !== "function") {
+    Object.defineProperty(objProto, "__lookupGetter__", {
+      configurable: true,
+      writable: true,
+      value(prop: PropertyKey) {
+        let cur = this
+        while (cur != null) {
+          const d = Object.getOwnPropertyDescriptor(cur, prop)
+          if (d) return d.get
+          cur = Object.getPrototypeOf(cur)
+        }
+        return undefined
+      }
+    })
+  }
+  if (typeof objProto.__lookupSetter__ !== "function") {
+    Object.defineProperty(objProto, "__lookupSetter__", {
+      configurable: true,
+      writable: true,
+      value(prop: PropertyKey) {
+        let cur = this
+        while (cur != null) {
+          const d = Object.getOwnPropertyDescriptor(cur, prop)
+          if (d) return d.set
+          cur = Object.getPrototypeOf(cur)
+        }
+        return undefined
+      }
+    })
+  }
 
   const NativeResponse = globalThis.Response
   if (typeof NativeResponse === "function") {

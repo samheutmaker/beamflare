@@ -13,6 +13,7 @@ export interface RemoteDeployPayload {
   readonly entryModAtom: string
   readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
   readonly doBindingSpecs: ReadonlyArray<{ readonly name: string; readonly className: string }>
+  readonly extraBindings?: ReadonlyArray<any>
   readonly vars: Record<string, unknown>
 }
 

@@ -13,6 +13,25 @@ export interface MultipartPart {
   readonly data: Buffer
 }
 
+export interface ExtraBindingSpec {
+  readonly type:
+    | "ratelimit"
+    | "analytics_engine"
+    | "service"
+    | "version_metadata"
+    | "kv_namespace"
+    | "r2_bucket"
+    | "hyperdrive"
+  readonly name: string
+  readonly limit?: number
+  readonly period?: number
+  readonly dataset?: string
+  readonly service?: string
+  readonly namespaceId?: string
+  readonly bucketName?: string
+  readonly hyperdriveId?: string
+}
+
 export interface DeployedScriptRecord {
   readonly scriptName: string
   readonly version: number
@@ -21,6 +40,7 @@ export interface DeployedScriptRecord {
   readonly mainModule: string
   readonly worker: WorkerHandler<any>
   readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
+  readonly extraBindings: ReadonlyArray<ExtraBindingSpec>
   readonly vars: Record<string, unknown>
   readonly beamDir: string
   readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
@@ -30,6 +50,9 @@ export interface DeployedScriptRecord {
 
 export interface WranglerDeployCallbacks {
   readonly onDeployed: (record: DeployedScriptRecord) => Promise<void>
+  readonly onSecretPut?: (scriptName: string, name: string, value: string) => Promise<void>
+  readonly onSecretDelete?: (scriptName: string, name: string) => Promise<void>
+  readonly listSecrets?: (scriptName: string) => ReadonlyArray<string>
   readonly getDeployed: (scriptName: string) => DeployedScriptRecord | undefined
   readonly listDeployed: () => ReadonlyArray<DeployedScriptRecord>
   readonly getTailWsUrl: (tailId: string, scriptName: string) => string
@@ -108,7 +131,69 @@ export class DurableObject {
     this.env = env;
   }
 }
+
+export class WorkerEntrypoint {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+
+export class WorkflowEntrypoint {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+
+export class RpcTarget {}
+
+export const env = new Proxy({}, {
+  get(_t, prop) {
+    const cur = globalThis.__beamflare_env;
+    return cur ? cur[prop] : undefined;
+  },
+  has(_t, prop) {
+    const cur = globalThis.__beamflare_env;
+    return cur ? prop in cur : false;
+  },
+  ownKeys() {
+    const cur = globalThis.__beamflare_env;
+    return cur ? Reflect.ownKeys(cur) : [];
+  },
+  getOwnPropertyDescriptor(_t, prop) {
+    const cur = globalThis.__beamflare_env;
+    if (cur && prop in cur) {
+      return { configurable: true, enumerable: true, value: cur[prop], writable: true };
+    }
+    return undefined;
+  }
+});
+
+export function waitUntil(promise) {
+  if (promise && typeof promise.catch === "function") {
+    promise.catch(() => {});
+  }
+}
 `
+
+export const OTEL_GLOBAL_SYM = Symbol.for("opentelemetry.js.api.1")
+
+export const wrapWorkerWithIsolatedOtel = (
+  worker: WorkerHandler<any>,
+  otelRegistry: Record<string, unknown>
+): WorkerHandler<any> => ({
+  ...worker,
+  fetch: async (request: Request, env: any, ctx: any) => {
+    const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+    ;(globalThis as any)[OTEL_GLOBAL_SYM] = otelRegistry
+    try {
+      return await worker.fetch(request, env, ctx)
+    } finally {
+      ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+    }
+  }
+})
 
 const compileAndLoadUploadedWorker = async (options: {
   readonly scriptName: string
@@ -143,12 +228,28 @@ const compileAndLoadUploadedWorker = async (options: {
       fileName.endsWith(".cjs")
     ) {
       let code = part.data.toString("utf8")
-      // Rewrite `cloudflare:workers` to our local shim (relative path)
+      // Rewrite `cloudflare:workers` (including minified `from"cloudflare:workers"`!) to our local shim
       const relDepth = path.dirname(fileName) === "." ? "./" : "../".repeat(path.dirname(fileName).split("/").length)
-      code = code.replace(/from\s+["']cloudflare:workers["']/g, `from "${relDepth}__bf_cloudflare_workers.mjs"`)
+      code = code
+        .replace(/from\s*["']cloudflare:workers["']/g, `from "${relDepth}__bf_cloudflare_workers.mjs"`)
+        .replace(/require\(\s*["']cloudflare:workers["']\s*\)/g, `require("${relDepth}__bf_cloudflare_workers.mjs")`)
       // Strip sourceMappingURL comments to keep compile clean
       code = code.replace(/\/\/# sourceMappingURL=.*$/gm, "")
       fs.writeFileSync(targetPath, code, "utf8")
+      // Normalize esbuild minified patterns & large flat bundles for OTP 29 BEAM
+      // (`super(), this.x = ...`, named class expressions, and >300 top-level bindings -> chunked `__bf_s`)
+      try {
+        const normalizerPath = path.resolve(process.cwd(), "src/api/normalizeBundle.mjs")
+        if (fs.existsSync(normalizerPath)) {
+          execFileSync("node", [normalizerPath, targetPath], {
+            cwd: process.cwd(),
+            stdio: "pipe",
+            timeout: 30000
+          })
+        }
+      } catch {
+        // Proceed with original source if node/typescript normalizer is unavailable
+      }
       rewrittenNames.add(fileName)
     } else if (fileName.endsWith(".html") || fileName.endsWith(".txt")) {
       // Wrangler uploads text/data assets as synthetic modules
@@ -162,6 +263,15 @@ const compileAndLoadUploadedWorker = async (options: {
     }
   }
 
+  // Rename main module to a versioned unique filename so multiple deployed scripts
+  // never collide on the same BEAM module atom (e.g. `tsbeam$mod$index_js_0ebd1114`)!
+  const uniqueMainName = `bf_mod_${safeName}_v${options.version}_${nonce}.mjs`
+  const mainModulePath = path.join(srcDir, mainModuleName)
+  const uniqueMainPath = path.join(srcDir, uniqueMainName)
+  if (fs.existsSync(mainModulePath)) {
+    fs.renameSync(mainModulePath, uniqueMainPath)
+  }
+
   // Unique entry filename per deploy version ensures a distinct BEAM module atom so
   // re-deployments load cleanly alongside/replacing previous versions with zero conflicts!
   const versionedEntryBase = `bf_entry_${safeName}_v${options.version}_${nonce}`
@@ -169,7 +279,7 @@ const compileAndLoadUploadedWorker = async (options: {
   const versionedEntryPath = path.join(srcDir, versionedEntryName)
   fs.writeFileSync(
     versionedEntryPath,
-    `export * from "./${mainModuleName}";\nexport { default } from "./${mainModuleName}";\n`,
+    `export * from "./${uniqueMainName}";\nexport { default } from "./${uniqueMainName}";\n`,
     "utf8"
   )
 
@@ -192,14 +302,64 @@ const compileAndLoadUploadedWorker = async (options: {
     throw new Error(`Failed to locate compiled entry module atom in ${reloadRes.upgradedModules.join(", ")}`)
   }
 
-  // Dynamically import the freshly hot-loaded BEAM module via tsbeam's module atom resolver!
-  const modExports: Record<string, any> = await import(entryModAtom)
-  const worker: WorkerHandler<any> = modExports.default
-  if (!worker || typeof worker.fetch !== "function") {
-    throw new Error(`Deployed script '${options.scriptName}' default export must implement fetch(request, env, ctx)`)
+  // Dynamically import the freshly hot-loaded BEAM module with an isolated OTel global registry
+  // so multiple `@inference-net/otel-cf-workers` scripts can coexist in one BEAM VM cleanly!
+  const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
+  const isolatedOtel: Record<string, unknown> = {}
+  ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+  let modExports: Record<string, any>
+  try {
+    modExports = await import(entryModAtom)
+  } finally {
+    ;(globalThis as any)[OTEL_GLOBAL_SYM] = prevOtel
   }
+  const rawDefault = modExports.default
+  if (
+    !rawDefault ||
+    (typeof rawDefault.fetch !== "function" &&
+      typeof rawDefault.tail !== "function" &&
+      typeof rawDefault.scheduled !== "function" &&
+      typeof rawDefault.queue !== "function")
+  ) {
+    throw new Error(
+      `Deployed script '${options.scriptName}' default export must implement fetch, tail, scheduled, or queue`
+    )
+  }
+  const baseWorker: WorkerHandler<any> =
+    typeof rawDefault.fetch === "function"
+      ? rawDefault
+      : {
+          fetch: async (request: Request, env: any, ctx: any) => {
+            const url = new URL(request.url)
+            if (url.pathname === "/__tail" && typeof rawDefault.tail === "function") {
+              const events = request.method === "POST" ? await request.json() : []
+              await rawDefault.tail(events, env, ctx)
+              return new Response(JSON.stringify({ ok: true, handler: "tail" }), {
+                status: 200,
+                headers: { "content-type": "application/json" }
+              })
+            }
+            if (url.pathname === "/__scheduled" && typeof rawDefault.scheduled === "function") {
+              await rawDefault.scheduled({ scheduledTime: Date.now(), cron: "" }, env, ctx)
+              return new Response(JSON.stringify({ ok: true, handler: "scheduled" }), {
+                status: 200,
+                headers: { "content-type": "application/json" }
+              })
+            }
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                script: options.scriptName,
+                handlers: Object.keys(rawDefault).filter((k) => typeof rawDefault[k] === "function")
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            )
+          }
+        }
+  const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel)
 
   const durableObjects: Array<DurableObjectBindingConfig> = []
+  const extraBindings: Array<ExtraBindingSpec> = []
   const vars: Record<string, unknown> = {}
   const bindings: Array<any> = Array.isArray(options.metadata.bindings) ? options.metadata.bindings : []
 
@@ -220,6 +380,50 @@ const compileAndLoadUploadedWorker = async (options: {
       vars[b.name] = b.text
     } else if (b.type === "json" && b.name) {
       vars[b.name] = b.json
+    } else if (b.type === "ratelimit" && b.name) {
+      extraBindings.push({
+        type: "ratelimit",
+        name: b.name,
+        limit: Number(b.simple?.limit ?? 100),
+        period: Number(b.simple?.period ?? 60)
+      })
+    } else if (b.type === "analytics_engine" && b.name) {
+      extraBindings.push({
+        type: "analytics_engine",
+        name: b.name,
+        dataset: String(b.dataset ?? b.name)
+      })
+    } else if (b.type === "service" && b.name) {
+      extraBindings.push({
+        type: "service",
+        name: b.name,
+        service: String(b.service ?? b.name)
+      })
+    } else if (b.type === "version_metadata" && b.name) {
+      extraBindings.push({
+        type: "version_metadata",
+        name: b.name
+      })
+    } else if (b.type === "kv_namespace" && b.name) {
+      extraBindings.push({
+        type: "kv_namespace",
+        name: b.name,
+        namespaceId: String(b.namespace_id ?? b.name)
+      })
+    } else if (b.type === "r2_bucket" && b.name) {
+      extraBindings.push({
+        type: "r2_bucket",
+        name: b.name,
+        bucketName: String(b.bucket_name ?? b.name)
+      })
+    } else if (b.type === "hyperdrive" && b.name) {
+      extraBindings.push({
+        type: "hyperdrive",
+        name: b.name,
+        hyperdriveId: String(b.id ?? b.name)
+      })
+    } else if (b.type === "secret_text" && b.name && typeof b.text === "string") {
+      vars[b.name] = b.text
     }
   }
 
@@ -231,6 +435,7 @@ const compileAndLoadUploadedWorker = async (options: {
     mainModule: mainModuleName,
     worker,
     durableObjects,
+    extraBindings,
     vars,
     beamDir,
     beamFiles,
@@ -262,11 +467,80 @@ export const handleWranglerApiRequest = async (
   body: Buffer | null,
   callbacks: WranglerDeployCallbacks
 ): Promise<Response | null> => {
-  // Match `/client/v4/accounts/:accountId/workers/...` (or `/accounts/:accountId/workers/...`)
+  // Match `/client/v4/...` endpoints used by official `wrangler deploy` (routes, custom domains, zones, workers)
   const normalized = pathname.startsWith("/client/v4") ? pathname.slice("/client/v4".length) : pathname
+
+  // Zones & route bindings (for `--env development` / `--env production` configs with `routes` / `custom_domain`)
+  if (normalized === "/zones" && method === "GET") {
+    return ok([
+      {
+        id: "beamflare-zone-000000000000000000000001",
+        name: "inference.net",
+        status: "active"
+      }
+    ])
+  }
+  if (/^\/zones\/[^/]+\/workers\/routes$/.test(normalized)) {
+    if (method === "GET") return ok([])
+    if (method === "POST") {
+      const parsed = body ? JSON.parse(body.toString("utf8")) : {}
+      return ok({ id: crypto.randomUUID(), pattern: parsed.pattern ?? "*", script: parsed.script ?? "" })
+    }
+  }
+  if (/^\/zones\/[^/]+\/workers\/routes\/[^/]+$/.test(normalized) && method === "DELETE") {
+    return ok({ id: normalized.split("/").pop() })
+  }
+
+  // R2 bucket & KV namespace existence checks used by wrangler before uploading bindings
+  const r2BucketMatch = normalized.match(/^\/accounts\/[^/]+\/r2\/buckets\/([^/]+)$/)
+  if (r2BucketMatch && method === "GET") {
+    return ok({
+      name: decodeURIComponent(r2BucketMatch[1]),
+      creation_date: new Date().toISOString(),
+      location: "ENAM"
+    })
+  }
+  if (/^\/accounts\/[^/]+\/r2\/buckets$/.test(normalized) && method === "GET") {
+    return ok({ buckets: [] })
+  }
+  const kvNsMatch = normalized.match(/^\/accounts\/[^/]+\/storage\/kv\/namespaces\/([^/]+)$/)
+  if (kvNsMatch && method === "GET") {
+    return ok({ id: decodeURIComponent(kvNsMatch[1]), title: decodeURIComponent(kvNsMatch[1]) })
+  }
+
   const m = normalized.match(/^\/accounts\/[^/]+\/workers\/(.*)$/)
   if (!m) return null
   const sub = m[1]
+
+  // Custom domains (`PUT|GET|DELETE /workers/domains/records`) & cron triggers (`PUT /scripts/:name/schedules`)
+  if (sub === "domains/records" || sub.startsWith("domains/records/")) {
+    if (method === "GET") return ok([])
+    const parsed = body ? JSON.parse(body.toString("utf8")) : {}
+    return ok({
+      id: crypto.randomUUID(),
+      hostname: parsed.hostname ?? "beamflare.local",
+      service: parsed.service ?? "",
+      environment: parsed.environment ?? "production"
+    })
+  }
+  if (/^scripts\/[^/]+\/schedules$/.test(sub)) {
+    const parsed = body ? JSON.parse(body.toString("utf8")) : []
+    return ok({ schedules: Array.isArray(parsed) ? parsed : [] })
+  }
+  if (/^scripts\/[^/]+\/settings$/.test(sub)) {
+    return ok({ bindings: [], logpush: false, tail_consumers: [] })
+  }
+
+  // GET /workers/scripts  (list deployed scripts — used by wrangler 4.111.x)
+  if (method === "GET" && sub === "scripts") {
+    return ok(
+      callbacks.listDeployed().map((s) => ({
+        id: s.scriptName,
+        etag: s.etag,
+        modified_on: new Date(s.deployedAt).toISOString()
+      }))
+    )
+  }
 
   // GET /workers/subdomain
   if (method === "GET" && sub === "subdomain") {
@@ -306,9 +580,37 @@ export const handleWranglerApiRequest = async (
     })
   }
 
-  // GET /workers/scripts/:name/secrets
-  if (method === "GET" && /^scripts\/[^/]+\/secrets$/.test(sub)) {
-    return ok([])
+  // GET|PUT|DELETE /workers/scripts/:name/secrets  (supports `wrangler secret put` & `secret bulk`!)
+  const secretsMatch = sub.match(/^scripts\/([^/]+)\/secrets$/)
+  if (secretsMatch) {
+    const scriptName = decodeURIComponent(secretsMatch[1])
+    if (method === "GET") {
+      const names = callbacks.listSecrets ? callbacks.listSecrets(scriptName) : []
+      return ok(names.map((name) => ({ name, type: "secret_text" })))
+    }
+    if (method === "PUT" && body) {
+      const parsed = JSON.parse(body.toString("utf8"))
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item?.name && typeof item.text === "string" && callbacks.onSecretPut) {
+            await callbacks.onSecretPut(scriptName, item.name, item.text)
+          }
+        }
+        return ok(parsed.map((i: any) => ({ name: i.name, type: "secret_text" })))
+      }
+      const data = parsed as { name?: string; text?: string }
+      if (data.name && typeof data.text === "string" && callbacks.onSecretPut) {
+        await callbacks.onSecretPut(scriptName, data.name, data.text)
+      }
+      return ok({ name: data.name, type: "secret_text" })
+    }
+  }
+  const secretDelMatch = sub.match(/^scripts\/([^/]+)\/secrets\/([^/]+)$/)
+  if (method === "DELETE" && secretDelMatch) {
+    if (callbacks.onSecretDelete) {
+      await callbacks.onSecretDelete(decodeURIComponent(secretDelMatch[1]), decodeURIComponent(secretDelMatch[2]))
+    }
+    return ok(null)
   }
 
   // GET /workers/scripts/:name/schedules
