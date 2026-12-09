@@ -575,6 +575,15 @@ export const DASHBOARD_HTML = `<!doctype html>
       } catch {}
     }
 
+    let snapTimer = null;
+    function scheduleSnapshot() {
+      if (snapTimer) return;
+      snapTimer = setTimeout(() => {
+        snapTimer = null;
+        fetchSnapshot();
+      }, 150);
+    }
+
     function connectWs() {
       const proto = location.protocol === "https:" ? "wss://" : "ws://";
       const ws = new WebSocket(proto + location.host + "/__beamflare/events");
@@ -592,6 +601,7 @@ export const DASHBOARD_HTML = `<!doctype html>
             allEvents.push(msg.event);
             if (allEvents.length > 300) allEvents.shift();
             renderEvents();
+            scheduleSnapshot();
           }
         } catch {}
       };

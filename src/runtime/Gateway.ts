@@ -118,6 +118,25 @@ const STATUS_TEXTS: Record<number, string> = {
   503: "Service Unavailable"
 }
 
+const sendHttp = (
+  socket: net.Socket,
+  status: number,
+  contentType: string,
+  body: Buffer,
+  extraHeaders = ""
+): void => {
+  if (socket.destroyed) return
+  const head = Buffer.from(
+    `HTTP/1.1 ${status} ${STATUS_TEXTS[status] || "OK"}\r\n` +
+      `Content-Type: ${contentType}\r\n` +
+      `Content-Length: ${body.length}\r\n` +
+      extraHeaders +
+      `Connection: close\r\n\r\n`,
+    "utf8"
+  )
+  socket.end(body.length > 0 ? Buffer.concat([head, body]) : head)
+}
+
 export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
   new Promise((resolve, reject) => {
     const server = net.createServer((socket: net.Socket) => {
@@ -156,42 +175,27 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           // Built-in Beamflare control-plane endpoints (status, cluster, shard, dashboard, WS streams)
           const urlPathname = parsed.rawPath.split("?")[0]
 
+          if (parsed.method === "GET" && urlPathname === "/favicon.ico") {
+            sendHttp(socket, 204, "image/x-icon", Buffer.alloc(0))
+            upgraded = true
+            return
+          }
+
           if (parsed.method === "GET" && urlPathname === "/__beamflare/status") {
-            const payload = Buffer.from(JSON.stringify(options.getStatus()), "utf8")
-            socket.write(
-              `HTTP/1.1 200 OK\r\n` +
-              `Content-Type: application/json\r\n` +
-              `Content-Length: ${payload.length}\r\n` +
-              `Connection: close\r\n\r\n`
-            )
-            socket.end(payload)
+            sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(options.getStatus()), "utf8"))
             upgraded = true
             return
           }
 
           if (parsed.method === "GET" && urlPathname === "/__beamflare/dashboard") {
-            const payload = Buffer.from(DASHBOARD_HTML, "utf8")
-            socket.write(
-              `HTTP/1.1 200 OK\r\n` +
-              `Content-Type: text/html; charset=utf-8\r\n` +
-              `Content-Length: ${payload.length}\r\n` +
-              `Connection: close\r\n\r\n`
-            )
-            socket.end(payload)
+            sendHttp(socket, 200, "text/html; charset=utf-8", Buffer.from(DASHBOARD_HTML, "utf8"))
             upgraded = true
             return
           }
 
           if (parsed.method === "GET" && urlPathname === "/__beamflare/cluster") {
             const snap = await options.getClusterSnapshot()
-            const payload = Buffer.from(JSON.stringify(snap), "utf8")
-            socket.write(
-              `HTTP/1.1 200 OK\r\n` +
-              `Content-Type: application/json\r\n` +
-              `Content-Length: ${payload.length}\r\n` +
-              `Connection: close\r\n\r\n`
-            )
-            socket.end(payload)
+            sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(snap), "utf8"))
             upgraded = true
             return
           }
@@ -201,14 +205,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             const binding = u.searchParams.get("binding") || ""
             const name = u.searchParams.get("name") || ""
             const result = options.resolveShard(binding, name)
-            const payload = Buffer.from(JSON.stringify(result), "utf8")
-            socket.write(
-              `HTTP/1.1 200 OK\r\n` +
-              `Content-Type: application/json\r\n` +
-              `Content-Length: ${payload.length}\r\n` +
-              `Connection: close\r\n\r\n`
-            )
-            socket.end(payload)
+            sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(result), "utf8"))
             upgraded = true
             return
           }
@@ -493,7 +490,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             return
           }
 
-          // Case 3: Standard HTTP Response
+          // Case 3: Standard HTTP Response (single atomic write+FIN to avoid TCP RST races)
           const resBody = Buffer.from(await response.arrayBuffer())
           const status = response.status || 200
           const statusText = response.statusText || STATUS_TEXTS[status] || "OK"
@@ -509,8 +506,8 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             headOut += `Content-Length: ${resBody.length}\r\n`
           }
           headOut += `Connection: close\r\n\r\n`
-          socket.write(headOut)
-          socket.end(resBody)
+          const headBuf = Buffer.from(headOut, "utf8")
+          socket.end(resBody.length > 0 ? Buffer.concat([headBuf, resBody]) : headBuf)
           upgraded = true
         } catch (err: any) {
           const msg = Buffer.from(err?.stack || err?.message || String(err), "utf8")

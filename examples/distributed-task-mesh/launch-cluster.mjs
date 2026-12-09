@@ -12,6 +12,7 @@ const PREFIX = "bf_demo_"
 const COOKIE = "beamflare_demo_cookie"
 
 console.log(`Launching 3-node beamflare cluster (dataDir=${DATA_DIR})...`)
+console.log(`Dashboard: http://127.0.0.1:8781/__beamflare/dashboard`)
 const children = PORTS.map((port, idx) => {
   const nodeName = `${PREFIX}${idx + 1}@127.0.0.1`
   const nodeDataDir = path.join(DATA_DIR, `node-${idx + 1}`)
