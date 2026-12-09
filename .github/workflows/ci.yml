@@ -1,0 +1,55 @@
+name: Beamflare CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+      - name: Install tsbeam + patched runtime
+        run: |
+          curl -fsSL https://github.com/ifharry/tsbeam/releases/download/v0.1.0/tsbeam-v0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+            | sudo tar -xz -C /usr/local
+          git clone --depth 1 -b fix/es2024-symbols-typedarray-and-runtime-perf https://github.com/samheutmaker/tsbeam.git ../tsbeam
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit + Upstream Cloudflare DOs
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm test
+      - name: Cloudflare DO Spec Conformance (SQLite + QuePaxa)
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm run test:spec
+      - name: Security, Auth & Fault Isolation
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm run test:security
+      - name: 3-Node QuePaxa Cluster E2E + Zero-Shared-Disk Failover
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm run test:cluster
+      - name: QuePaxa Jepsen-Lite Chaos & Rolling Restart
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm run test:chaos
+      - name: Official Wrangler Deploy & Tail + Dashboard E2E
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm run test:wrangler && npm run test:obs
+      - name: 3-Node Load & Concurrency Benchmark
+        env:
+          TSBEAM_RUNTIME_DIR: ../tsbeam/runtime
+        run: npm run test:load

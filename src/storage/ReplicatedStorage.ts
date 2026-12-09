@@ -12,10 +12,11 @@ import type {
 
 // Structured Value Codec (matches SqliteStorage)
 const encodeValue = (value: unknown): string =>
-  JSON.stringify(value, (_k, v) => {
+  JSON.stringify(value, function(this: any, k: string, v: unknown) {
+    const raw = this && typeof this === "object" ? this[k] : v
+    if (raw instanceof Date) return { __bf_type: "date", iso: raw.toISOString() }
     if (v instanceof Uint8Array) return { __bf_type: "u8", data: Buffer.from(v).toString("base64") }
     if (v instanceof ArrayBuffer) return { __bf_type: "ab", data: Buffer.from(v).toString("base64") }
-    if (v instanceof Date) return { __bf_type: "date", iso: v.toISOString() }
     if (v instanceof Map) return { __bf_type: "map", entries: Array.from(v.entries()) }
     if (v instanceof Set) return { __bf_type: "set", values: Array.from(v.values()) }
     if (typeof v === "bigint") return { __bf_type: "bigint", str: v.toString() }
@@ -94,9 +95,9 @@ class MemorySqlCursor<T = Record<string, unknown>> implements SqlStorageCursor<T
  */
 export class QuePaxaStateMachine {
   private readonly kvTable: RawEtsTable<string, string>
-  private readonly sqlDbs = new Map<string, DatabaseSync>()
-  private readonly alarms = new Map<string, number>()
-  private readonly alarmListeners = new Map<string, (ts: number | null) => void>()
+  private readonly sqlDbs: RawEtsTable<string, DatabaseSync>
+  private readonly alarms: RawEtsTable<string, number>
+  private readonly alarmListeners: RawEtsTable<string, (ts: number | null) => void>
 
   constructor(kvTable?: RawEtsTable<string, string>) {
     this.kvTable =
@@ -107,6 +108,24 @@ export class QuePaxaStateMachine {
         readConcurrency: true,
         writeConcurrency: true
       })
+    this.sqlDbs = RawETS.create<string, DatabaseSync>({
+      type: "set",
+      access: "public",
+      readConcurrency: true,
+      writeConcurrency: true
+    })
+    this.alarms = RawETS.create<string, number>({
+      type: "set",
+      access: "public",
+      readConcurrency: true,
+      writeConcurrency: true
+    })
+    this.alarmListeners = RawETS.create<string, (ts: number | null) => void>({
+      type: "set",
+      access: "public",
+      readConcurrency: true,
+      writeConcurrency: true
+    })
   }
 
   private compositeKey(scopeKey: string, key: string): string {
@@ -220,8 +239,9 @@ export class QuePaxaStateMachine {
     for (const db of this.sqlDbs.values()) {
       try { db.close() } catch {}
     }
-    this.sqlDbs.clear()
-    this.alarms.clear()
+    try { this.sqlDbs.drop() } catch {}
+    try { this.alarms.drop() } catch {}
+    try { this.alarmListeners.drop() } catch {}
   }
 }
 
@@ -288,18 +308,22 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
           kind: "sql_exec",
           query,
           bindings: [...bindings],
-          originNode: qpEngine.selfNode
+          originNode: qpEngine.instanceId
         })
         return new MemorySqlCursor<T>([], [], 0, written)
       },
 
       get databaseSize(): number {
         try {
-          const pc = (db.prepare("PRAGMA page_count").get() as any)?.page_count ?? 0
-          const ps = (db.prepare("PRAGMA page_size").get() as any)?.page_size ?? 4096
-          return Number(pc) * Number(ps)
+          let kvBytes = 0
+          for (const [k, v] of sm.kvEntries(scopeKey)) {
+            kvBytes += k.length + v.length
+          }
+          const tbls = db.prepare("SELECT count(*) as c FROM sqlite_master").get() as { c?: number } | undefined
+          const sqlPages = Number(tbls?.c ?? 0) * 4096
+          return Math.max(kvBytes + sqlPages, 4096)
         } catch {
-          return 0
+          return 4096
         }
       }
     }
@@ -313,9 +337,12 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
   async flushPendingSql(): Promise<void> {
     if (this.pendingSqlOps.length === 0) return
     const batch = this.pendingSqlOps.splice(0, this.pendingSqlOps.length)
-    // Note: local SQLite already applied these synchronously; mark entry so local
-    // applyEntry skips double-applying SQL if already executed locally.
-    await this.engine.propose(this.scopeKey, batch)
+    try {
+      await this.engine.propose(this.scopeKey, batch)
+    } catch (err) {
+      this.pendingSqlOps.unshift(...batch)
+      throw err
+    }
   }
 
   get<T = unknown>(key: string): Promise<T | undefined>

@@ -123,9 +123,14 @@ export const start = (
       bindingsByName.set(b.name, b)
     }
 
-    // Map "<bindingName>:<idHex>" -> registered local GenServer name ("bf_do_<nonce>_<binding>_<hex>")
-    const localActors = new Map<string, string>()
-    const actorSummaries = new Map<string, () => ActorSummary>()
+    // Lock-free ETS tables shared across Gateway, NodeRouter, and DO actor BEAM processes!
+    const localActors = yield* ETS.make<string, string>({ type: "set" }).pipe(
+      Effect.mapError((e) => new Error(e.message))
+    )
+    const actorSummaries = yield* ETS.make<string, () => ActorSummary>({ type: "set" }).pipe(
+      Effect.mapError((e) => new Error(e.message))
+    )
+    const spawningActors = new Map<string, Promise<string>>()
     const env: Record<string, unknown> = { ...(config.vars ?? {}) }
     const deployedScripts = new Map<string, DeployedScriptRecord>()
     let activeWorker:
@@ -158,8 +163,9 @@ export const start = (
       for (const entry of detsLog.allEntries()) {
         sm.applyEntry(entry)
       }
+      const selfInstanceId = `${selfNode}#${instanceNonce}`
       const onDecided = (entry: any) => {
-        sm.applyEntry(entry, selfNode)
+        sm.applyEntry(entry, selfInstanceId)
       }
       yield* GenServer.startLink(
         QuePaxaRecorderDef,
@@ -169,6 +175,7 @@ export const start = (
 
       const engine = new QuePaxaEngine({
         selfNode,
+        instanceId: selfInstanceId,
         log: detsLog,
         onDecided,
         onDecision: (info) => {
@@ -180,6 +187,19 @@ export const start = (
         }
       })
       quepaxaCtx = { engine, sm }
+
+      // Automatically catch up whenever a peer node joins/rejoins the BEAM cluster
+      // AND run a lightweight periodic anti-entropy catch-up (every 300ms) so every
+      // restarted replica closes any gaps immediately!
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const timer = setInterval(() => {
+            void engine.catchUp().catch(() => {})
+          }, 300)
+          return timer
+        }),
+        (timer) => Effect.sync(() => clearInterval(timer))
+      )
     }
 
     const getOrSpawnLocalActor = async (
@@ -187,50 +207,79 @@ export const start = (
       id: DurableObjectId
     ): Promise<string> => {
       const key = `${bindingName}:${id.toString()}`
-      const existing = localActors.get(key)
+      const existing = localActors.raw.get(key)
       if (existing !== undefined) {
-        return existing
+        const alive = await Effect.runPromise(GenServer.whereis(existing))
+        if (alive._tag === "Some") {
+          return existing
+        }
+        localActors.raw.delete(key)
+        actorSummaries.raw.delete(key)
       }
-      const binding = bindingsByName.get(bindingName)
-      if (!binding) {
-        throw new Error(`Unknown Durable Object binding '${bindingName}'`)
+      // Single-flight coalescing: concurrent cold starts for the same DO await one spawn!
+      const inflight = spawningActors.get(key)
+      if (inflight !== undefined) {
+        return await inflight
       }
-      if (quepaxaCtx !== undefined) {
-        // Ensure local replica is caught up to latest decided QuePaxa slot before waking DO
-        await quepaxaCtx.engine.catchUp()
-      }
-      const actorName = `bf_do_${instanceNonce}_${bindingName}_${id.toString()}`
-      const spec = await Effect.runPromise(
-        GenServer.childSpec(
-          DurableObjectActorDef,
-          {
-            bindingName,
-            id,
-            ctor: binding.constructor,
-            env,
-            dataDir,
-            quepaxa: quepaxaCtx,
-            onSummaryRegistered: (k, getter) => actorSummaries.set(k, getter),
-            onSummaryRemoved: (k) => actorSummaries.delete(k),
-            onAlarmFired: (bName, objId) => {
-              eventBus.emit("alarm_fired", `alarm() fired on ${bName}/${objId.slice(0, 10)}`, {
-                bindingName: bName,
-                objectId: objId
-              })
-            }
-          },
-          { id: actorName, name: actorName, restart: "transient" }
+      const spawnPromise = (async () => {
+        const binding = bindingsByName.get(bindingName)
+        if (!binding) {
+          throw new Error(`Unknown Durable Object binding '${bindingName}'`)
+        }
+        if (quepaxaCtx !== undefined) {
+          // Ensure local replica is caught up to latest decided QuePaxa slot before waking DO
+          await quepaxaCtx.engine.catchUp()
+        }
+        const actorName = `bf_do_${instanceNonce}_${bindingName}_${id.toString()}`
+        const spec = await Effect.runPromise(
+          GenServer.childSpec(
+            DurableObjectActorDef,
+            {
+              bindingName,
+              id,
+              ctor: binding.constructor,
+              env,
+              dataDir,
+              quepaxa: quepaxaCtx,
+              onSummaryRegistered: (k, getter) => actorSummaries.raw.set(k, getter),
+              onSummaryRemoved: (k) => actorSummaries.raw.delete(k),
+              onAlarmFired: (bName, objId) => {
+                eventBus.emit("alarm_fired", `alarm() fired on ${bName}/${objId.slice(0, 10)}`, {
+                  bindingName: bName,
+                  objectId: objId
+                })
+              }
+            },
+            { id: actorName, name: actorName, restart: "transient" }
+          )
         )
-      )
-      await Effect.runPromise(DynamicSupervisor.startChild(objectSup, spec))
-      localActors.set(key, actorName)
-      await Effect.runPromise(ETS.updateCounter(metrics, "objects_spawned", 1, 0).pipe(Effect.ignore))
-      eventBus.emit("do_spawn", `spawned ${bindingName}/${id.name ?? id.toString().slice(0, 12)}`, {
-        bindingName,
-        objectId: id.toString(),
-        name: id.name
-      })
-      return actorName
+        try {
+          await Effect.runPromise(DynamicSupervisor.startChild(objectSup, spec))
+        } catch (err: any) {
+          // Cross-process cold-start race (local Gateway vs remote NodeRouter): if already started, reuse!
+          const msg = err?.message || String(err)
+          if (!msg.includes("already_started")) {
+            throw err
+          }
+          const already = await Effect.runPromise(GenServer.whereis(actorName))
+          if (already._tag === "None") throw err
+        }
+        localActors.raw.set(key, actorName)
+        await Effect.runPromise(ETS.updateCounter(metrics, "objects_spawned", 1, 0).pipe(Effect.ignore))
+        eventBus.emit("do_spawn", `spawned ${bindingName}/${id.name ?? id.toString().slice(0, 12)}`, {
+          bindingName,
+          objectId: id.toString(),
+          name: id.name
+        })
+        return actorName
+      })()
+
+      spawningActors.set(key, spawnPromise)
+      try {
+        return await spawnPromise
+      } finally {
+        spawningActors.delete(key)
+      }
     }
 
     const fetchLocal = async (
@@ -323,10 +372,10 @@ export const start = (
         bindingsByName.set(b.name, b)
         env[b.name] = createNamespace(b.name, dispatcher)
         const prefix = `${b.name}:`
-        for (const [key, actorName] of [...localActors.entries()]) {
+        for (const [key, actorName] of localActors.raw.entries()) {
           if (key.startsWith(prefix)) {
-            localActors.delete(key)
-            actorSummaries.delete(key)
+            localActors.raw.delete(key)
+            actorSummaries.raw.delete(key)
             await Effect.runPromise(GenServer.stopServer(actorName).pipe(Effect.ignore))
           }
         }
@@ -420,7 +469,7 @@ export const start = (
     const getStatus = () => {
       const liveNodes = getLiveClusterNodes()
       const objects: Array<ActorSummary> = []
-      for (const getter of actorSummaries.values()) {
+      for (const getter of actorSummaries.raw.values()) {
         try {
           objects.push(getter())
         } catch {}
@@ -440,7 +489,7 @@ export const start = (
           etag: s.etag,
           durableObjects: s.durableObjects.map((d) => `${d.name}:${d.className}`)
         })),
-        activeObjects: localActors.size,
+        activeObjects: localActors.raw.size,
         objects,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
         totalRequests: metrics.raw.get("total_requests") ?? 0,
@@ -501,7 +550,7 @@ export const start = (
           node: selfNode,
           httpHost: advertiseHost,
           httpPort: boundPort,
-          activeObjects: localActors.size
+          activeObjects: localActors.raw.size
         }),
         getFullStatus: getStatus
       },
@@ -523,6 +572,8 @@ export const start = (
               return activeWorker
             },
             wranglerCallbacks,
+            apiToken: config.apiToken ?? process.env.BEAMFLARE_API_TOKEN,
+            maxBodyBytes: config.maxBodyBytes,
             eventBus,
             getStatus,
             getClusterSnapshot,

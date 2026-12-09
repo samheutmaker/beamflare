@@ -139,6 +139,10 @@ export interface BeamflareConfig {
   readonly worker?: WorkerHandler<any>
   /** Registered Durable Object bindings (optional — can be deployed live via `wrangler deploy`) */
   readonly durableObjects?: ReadonlyArray<DurableObjectBindingConfig>
+  /** Optional bearer token required for `/client/v4/*` (`wrangler deploy` / `wrangler tail`). Also reads `BEAMFLARE_API_TOKEN`. */
+  readonly apiToken?: string
+  /** Max HTTP request body size in bytes (default: 32 MiB) */
+  readonly maxBodyBytes?: number
   /** Extra plain env bindings (vars, secrets, etc.) */
   readonly vars?: Record<string, unknown>
   /** Cluster topology configuration for multi-node networking */

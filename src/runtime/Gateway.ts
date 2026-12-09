@@ -24,6 +24,8 @@ export interface GatewayOptions {
     readonly env: Record<string, unknown>
   } | undefined
   readonly wranglerCallbacks?: WranglerDeployCallbacks
+  readonly apiToken?: string
+  readonly maxBodyBytes?: number
   readonly eventBus?: BeamflareEventBus
   readonly getStatus: () => Record<string, unknown>
   readonly getClusterSnapshot: () => Promise<Record<string, unknown>>
@@ -48,13 +50,25 @@ interface ParsedHttpHead {
   readonly rawHeadEnd: number
 }
 
-const parseHttpHead = (buf: Buffer): ParsedHttpHead | null => {
+const VALID_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+const MAX_HEADER_BYTES = 64 * 1024
+const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+
+const parseHttpHead = (buf: Buffer): ParsedHttpHead | "invalid" | null => {
   const sep = buf.indexOf("\r\n\r\n")
-  if (sep === -1) return null
+  if (sep === -1) {
+    if (buf.length > MAX_HEADER_BYTES) return "invalid"
+    return null
+  }
+  if (sep > MAX_HEADER_BYTES) return "invalid"
   const headStr = buf.subarray(0, sep).toString("utf8")
   const lines = headStr.split("\r\n")
-  if (lines.length === 0) return null
-  const [method = "GET", rawPath = "/"] = lines[0].split(" ")
+  if (lines.length === 0) return "invalid"
+  const reqParts = lines[0].split(" ")
+  if (reqParts.length < 3 || !reqParts[2].startsWith("HTTP/")) return "invalid"
+  const method = reqParts[0].toUpperCase()
+  const rawPath = reqParts[1]
+  if (!VALID_HTTP_METHODS.has(method) || !rawPath.startsWith("/")) return "invalid"
   const headers: Record<string, string> = {}
   const headerEntries: Array<readonly [string, string]> = []
   for (let i = 1; i < lines.length; i++) {
@@ -112,7 +126,9 @@ const STATUS_TEXTS: Record<number, string> = {
   404: "Not Found",
   405: "Method Not Allowed",
   409: "Conflict",
+  413: "Payload Too Large",
   429: "Too Many Requests",
+  431: "Request Header Fields Too Large",
   500: "Internal Server Error",
   502: "Bad Gateway",
   503: "Service Unavailable"
@@ -139,20 +155,45 @@ const sendHttp = (
 
 export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
   new Promise((resolve, reject) => {
+    const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+
     const server = net.createServer((socket: net.Socket) => {
       let buf = Buffer.alloc(0)
       let upgraded = false
       let processing = false
 
+      try {
+        socket.setTimeout(30_000, () => {
+          if (!upgraded && !socket.destroyed) socket.destroy()
+        })
+      } catch {}
+
       const tryHandle = async () => {
         if (upgraded || processing) return
         const parsed = parseHttpHead(buf)
+        if (parsed === "invalid") {
+          const status = buf.length > MAX_HEADER_BYTES ? 431 : 400
+          sendHttp(socket, status, "text/plain", Buffer.from(STATUS_TEXTS[status] || "Bad Request", "utf8"))
+          upgraded = true
+          return
+        }
         if (!parsed) return
+
+        if (parsed.contentLength > maxBodyBytes) {
+          sendHttp(socket, 413, "text/plain", Buffer.from("Payload Too Large", "utf8"))
+          upgraded = true
+          return
+        }
 
         let body: Buffer | null = null
         let totalConsumed = parsed.rawHeadEnd
 
         if (parsed.isChunked) {
+          if (buf.length - parsed.rawHeadEnd > maxBodyBytes) {
+            sendHttp(socket, 413, "text/plain", Buffer.from("Payload Too Large", "utf8"))
+            upgraded = true
+            return
+          }
           const decoded = decodeChunkedBody(buf.subarray(parsed.rawHeadEnd))
           if (!decoded) return
           body = decoded.body
@@ -327,6 +368,28 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             options.wranglerCallbacks &&
             (urlPathname.startsWith("/client/v4/") || urlPathname.startsWith("/accounts/"))
           ) {
+            if (options.apiToken) {
+              const auth = parsed.headers["authorization"] || ""
+              const expected = `Bearer ${options.apiToken}`
+              if (auth !== expected) {
+                sendHttp(
+                  socket,
+                  401,
+                  "application/json",
+                  Buffer.from(
+                    JSON.stringify({
+                      success: false,
+                      errors: [{ code: 10000, message: "Authentication error" }],
+                      messages: [],
+                      result: null
+                    }),
+                    "utf8"
+                  )
+                )
+                upgraded = true
+                return
+              }
+            }
             const apiRes = await handleWranglerApiRequest(
               parsed.method,
               urlPathname,

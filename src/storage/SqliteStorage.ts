@@ -14,15 +14,16 @@ import type {
 // ===========================================================================
 
 const encodeValue = (value: unknown): string =>
-  JSON.stringify(value, (_k, v) => {
+  JSON.stringify(value, function(this: any, k: string, v: unknown) {
+    const raw = this && typeof this === "object" ? this[k] : v
+    if (raw instanceof Date) {
+      return { __bf_type: "date", iso: raw.toISOString() }
+    }
     if (v instanceof Uint8Array) {
       return { __bf_type: "u8", data: Buffer.from(v).toString("base64") }
     }
     if (v instanceof ArrayBuffer) {
       return { __bf_type: "ab", data: Buffer.from(v).toString("base64") }
-    }
-    if (v instanceof Date) {
-      return { __bf_type: "date", iso: v.toISOString() }
     }
     if (v instanceof Map) {
       return { __bf_type: "map", entries: Array.from(v.entries()) }
@@ -184,11 +185,15 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
 
       get databaseSize(): number {
         try {
-          const pc = (db.prepare("PRAGMA page_count").get() as any)?.page_count ?? 0
-          const ps = (db.prepare("PRAGMA page_size").get() as any)?.page_size ?? 4096
-          return Number(pc) * Number(ps)
+          if (dbPath !== ":memory:" && fs.existsSync(dbPath)) {
+            let total = fs.statSync(dbPath).size
+            if (fs.existsSync(dbPath + "-wal")) total += fs.statSync(dbPath + "-wal").size
+            if (total > 0) return total
+          }
+          const tbls = db.prepare("SELECT count(*) as c FROM sqlite_master").get() as { c?: number } | undefined
+          return Math.max(1, Number(tbls?.c ?? 1)) * 4096
         } catch {
-          return 0
+          return 4096
         }
       }
     }

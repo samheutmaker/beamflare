@@ -58,13 +58,20 @@ npx wrangler tail
 
 ```bash
 npm install
-npm run typecheck       # strict TypeScript check (0 errors)
-npm test                # 5/5 single-node + QuePaxa + upstream Cloudflare DO tests
-npm run test:cluster    # 5/5 3-node QuePaxa + DETS + WS + zero-shared-disk SIGKILL failover
-npm run test:wrangler   # Official `wrangler deploy` v1 + v2 zero-downtime deploy across 2 BEAM nodes
-npm run test:obs        # Dashboard + cluster telemetry + live cross-node `wrangler tail` E2E
+npm run test:all        # runs ALL 9 verification suites end-to-end:
+#   typecheck      — strict TypeScript check (0 errors)
+#   test           — 5/5 single-node + QuePaxa + upstream Cloudflare DOs
+#   test:spec      — 12/12 Cloudflare DO spec conformance (SQLite + QuePaxa)
+#   test:security  — 8/8 bearer auth, 400/413/431 limits, trickle TCP, fault isolation
+#   test:cluster   — 5/5 3-node QuePaxa + DETS + WS + zero-shared-disk SIGKILL failover
+#   test:chaos     — Jepsen-lite 60x write storm + node crash/catch-up + full 3-node rolling restart
+#   test:wrangler  — official `wrangler deploy` v1 + v2 zero-downtime deploy across 2 BEAM nodes
+#   test:obs       — live Dashboard + cluster telemetry + cross-node `wrangler tail` E2E
+#   test:load      — 400 concurrent requests across 100 Durable Objects on 3 QuePaxa nodes (0 errors)
+
 npm run demo:chat       # run Cloudflare's Edge Chat app on http://127.0.0.1:8788
 npm run demo:cluster    # launch a 3-node local cluster on :8781, :8782, :8783
+docker compose up       # launch a 3-container multi-host cluster with isolated volumes
 ```
 
 > Requires `tsbeam` with the ES2024 + runtime hot-path fixes in [ifharry/tsbeam#1](https://github.com/ifharry/tsbeam/pull/1) (pass `TSBEAM_RUNTIME_DIR=<path-to-tsbeam>/runtime`).

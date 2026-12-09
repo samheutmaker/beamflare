@@ -20,19 +20,27 @@ export type StorageOp =
   | { readonly kind: "kv_delete_all" }
   | { readonly kind: "alarm_set"; readonly scheduledTime: number }
   | { readonly kind: "alarm_delete" }
-  | { readonly kind: "sql_exec"; readonly query: string; readonly bindings: ReadonlyArray<unknown>; readonly originNode?: string }
+  | {
+    readonly kind: "sql_exec"
+    readonly query: string
+    readonly bindings: ReadonlyArray<unknown>
+    readonly originNode?: string
+  }
   | { readonly kind: "noop" }
 
 /**
  * Durable per-node consensus log backed by Erlang/OTP `dets` (disk-based term
  * storage) paired with lock-free in-memory `ETS` (`ordered_set`) tables.
  *
- * Each node writes ONLY to its own local `.dets` file — zero shared disk!
+ * Maintains a strict contiguous watermark (`contiguousSlot`) so out-of-order
+ * `Decide` messages never leave permanent gaps or apply state-machine transitions
+ * out of order. Each node writes ONLY to its own local `.dets` file (zero shared disk).
  */
 export class DetsLog {
   private readonly detsAtom: unknown | null
   private readonly logCache: RawEtsTable<number, QuePaxaLogEntry>
-  private highestSlot = 0
+  private contiguousSlot = 0
+  private maxSlotSeen = 0
   private closed = false
 
   constructor(filePath: string | ":memory:", tableTag: string) {
@@ -53,28 +61,41 @@ export class DetsLog {
     const openRes = dets.open_file(atomName, [
       interop.tuple(interop.atom("file"), interop.charlist(filePath)),
       interop.tuple(interop.atom("type"), interop.atom("set")),
-      interop.tuple(interop.atom("auto_save"), 1000)
+      interop.tuple(interop.atom("auto_save"), 250)
     ])
     if (String(openRes[0]) !== "ok") {
       throw new Error(`Failed to open DETS consensus log at ${filePath}: ${String(openRes[1])}`)
     }
     this.detsAtom = atomName
 
-    // Replay all persisted decided slots from local DETS into hot ETS cache
-    let slot = 1
-    while (true) {
-      const found = dets.lookup(atomName, slot) as Array<any>
-      if (!found || found.length === 0) break
-      const rawJson = String(found[0][1])
-      const entry = JSON.parse(rawJson) as QuePaxaLogEntry
-      this.logCache.set(slot, entry)
-      this.highestSlot = slot
-      slot++
+    // Load ALL persisted slots from local DETS (even if a crash left a temporary gap)
+    const allRows = dets.match_object(atomName, interop.atom("_")) as Array<any>
+    if (Array.isArray(allRows)) {
+      for (const row of allRows) {
+        const slot = Number(row[0])
+        if (!Number.isInteger(slot) || slot < 1) continue
+        const entry = JSON.parse(String(row[1])) as QuePaxaLogEntry
+        this.logCache.set(slot, entry)
+        if (slot > this.maxSlotSeen) this.maxSlotSeen = slot
+      }
+    }
+    while (this.logCache.has(this.contiguousSlot + 1)) {
+      this.contiguousSlot++
     }
   }
 
+  /** Highest slot `s` such that EVERY slot `1..s` is durably present (gap-free!). */
   get lastSlot(): number {
-    return this.highestSlot
+    return this.contiguousSlot
+  }
+
+  /** Highest slot number seen (may be > lastSlot if a gap is currently being filled). */
+  get highestSlot(): number {
+    return this.maxSlotSeen
+  }
+
+  hasGap(): boolean {
+    return this.maxSlotSeen > this.contiguousSlot
   }
 
   get(slot: number): QuePaxaLogEntry | undefined {
@@ -87,36 +108,51 @@ export class DetsLog {
 
   /**
    * Atomically persists a decided QuePaxa slot to local DETS (synced to disk)
-   * and inserts it into the hot ETS ordered_set. Idempotent for duplicate decides.
+   * and returns the newly-contiguous entries ready to be applied in exact slot
+   * order `contiguousSlot + 1, contiguousSlot + 2, ...` to the state machine!
    */
-  appendDecided(entry: QuePaxaLogEntry): boolean {
-    if (this.closed) return false
+  appendDecided(entry: QuePaxaLogEntry): Array<QuePaxaLogEntry> {
+    if (this.closed) return []
     const existing = this.logCache.get(entry.slot)
     if (existing !== undefined) {
-      return false
+      return []
     }
     if (this.detsAtom !== null) {
       dets.insert(this.detsAtom, interop.tuple(entry.slot, JSON.stringify(entry)))
-      dets.sync(this.detsAtom)
     }
     this.logCache.set(entry.slot, entry)
-    if (entry.slot > this.highestSlot) {
-      this.highestSlot = entry.slot
+    if (entry.slot > this.maxSlotSeen) {
+      this.maxSlotSeen = entry.slot
     }
-    return true
+
+    // Advance contiguous watermark and emit entries in strict slot order!
+    const newlyReady: Array<QuePaxaLogEntry> = []
+    while (this.logCache.has(this.contiguousSlot + 1)) {
+      this.contiguousSlot++
+      const next = this.logCache.get(this.contiguousSlot)
+      if (next !== undefined) newlyReady.push(next)
+    }
+    return newlyReady
   }
 
   entriesSince(fromSlot: number): Array<QuePaxaLogEntry> {
     const out: Array<QuePaxaLogEntry> = []
-    for (let s = Math.max(1, fromSlot); s <= this.highestSlot; s++) {
+    const start = Math.max(1, fromSlot)
+    for (let s = start; s <= this.maxSlotSeen; s++) {
       const e = this.logCache.get(s)
       if (e !== undefined) out.push(e)
     }
     return out
   }
 
+  /** Returns all contiguous entries `1..contiguousSlot` in exact order for boot replay. */
   allEntries(): Array<QuePaxaLogEntry> {
-    return this.entriesSince(1)
+    const out: Array<QuePaxaLogEntry> = []
+    for (let s = 1; s <= this.contiguousSlot; s++) {
+      const e = this.logCache.get(s)
+      if (e !== undefined) out.push(e)
+    }
+    return out
   }
 
   close(): void {

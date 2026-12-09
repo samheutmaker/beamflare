@@ -80,29 +80,35 @@ export class BeamflareWebSocket implements CFWebSocket {
     }
 
     const processChunk = (chunk: Buffer) => {
-      for (const frame of decoder.push(chunk)) {
-        if (frame.opcode === OPCODE_TEXT) {
-          peer.deliverMessage(frame.payload.toString("utf8"))
-        } else if (frame.opcode === OPCODE_BINARY) {
-          const ab = frame.payload.buffer.slice(
-            frame.payload.byteOffset,
-            frame.payload.byteOffset + frame.payload.byteLength
-          ) as ArrayBuffer
-          peer.deliverMessage(ab)
-        } else if (frame.opcode === OPCODE_PING) {
-          if (!socket.destroyed) socket.write(encodeFrame(OPCODE_PONG, frame.payload, false))
-        } else if (frame.opcode === OPCODE_CLOSE) {
-          const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1000
-          const reason = frame.payload.length > 2 ? frame.payload.subarray(2).toString("utf8") : ""
-          this.readyState = 3
-          peer.deliverClose(code, reason, true)
-          if (!socket.destroyed) {
-            try {
-              socket.write(encodeCloseFrame(code, reason, false))
-              socket.end()
-            } catch {}
+      try {
+        for (const frame of decoder.push(chunk)) {
+          if (frame.opcode === OPCODE_TEXT) {
+            peer.deliverMessage(frame.payload.toString("utf8"))
+          } else if (frame.opcode === OPCODE_BINARY) {
+            const ab = frame.payload.buffer.slice(
+              frame.payload.byteOffset,
+              frame.payload.byteOffset + frame.payload.byteLength
+            ) as ArrayBuffer
+            peer.deliverMessage(ab)
+          } else if (frame.opcode === OPCODE_PING) {
+            if (!socket.destroyed) socket.write(encodeFrame(OPCODE_PONG, frame.payload, false))
+          } else if (frame.opcode === OPCODE_CLOSE) {
+            const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1000
+            const reason = frame.payload.length > 2 ? frame.payload.subarray(2).toString("utf8") : ""
+            this.readyState = 3
+            peer.deliverClose(code, reason, true)
+            if (!socket.destroyed) {
+              try {
+                socket.write(encodeCloseFrame(code, reason, false))
+                socket.end()
+              } catch {}
+            }
           }
         }
+      } catch {
+        this.readyState = 3
+        peer.deliverClose(1002, "protocol error", false)
+        if (!socket.destroyed) socket.destroy()
       }
     }
 

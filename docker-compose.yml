@@ -1,0 +1,59 @@
+services:
+  beamflare-1:
+    build: .
+    hostname: beamflare-1
+    command: ["tsbeam", "run", "--name", "bf1@beamflare-1", "--cookie", "beamflare_prod_cookie", "src/server.ts"]
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      ADVERTISE_HOST: "beamflare-1"
+      DATA_DIR: "/data"
+      STORAGE_ENGINE: "quepaxa"
+      CLUSTER_STRATEGY: "epmd"
+      CLUSTER_HOSTS: "bf1@beamflare-1,bf2@beamflare-2,bf3@beamflare-3"
+      BEAMFLARE_API_TOKEN: "beamflare-local-token"
+    ports:
+      - "8781:8787"
+    volumes:
+      - bf_node1:/data
+
+  beamflare-2:
+    build: .
+    hostname: beamflare-2
+    command: ["tsbeam", "run", "--name", "bf2@beamflare-2", "--cookie", "beamflare_prod_cookie", "src/server.ts"]
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      ADVERTISE_HOST: "beamflare-2"
+      DATA_DIR: "/data"
+      STORAGE_ENGINE: "quepaxa"
+      CLUSTER_STRATEGY: "epmd"
+      CLUSTER_HOSTS: "bf1@beamflare-1,bf2@beamflare-2,bf3@beamflare-3"
+      BEAMFLARE_API_TOKEN: "beamflare-local-token"
+    ports:
+      - "8782:8787"
+    volumes:
+      - bf_node2:/data
+
+  beamflare-3:
+    build: .
+    hostname: beamflare-3
+    command: ["tsbeam", "run", "--name", "bf3@beamflare-3", "--cookie", "beamflare_prod_cookie", "src/server.ts"]
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      ADVERTISE_HOST: "beamflare-3"
+      DATA_DIR: "/data"
+      STORAGE_ENGINE: "quepaxa"
+      CLUSTER_STRATEGY: "epmd"
+      CLUSTER_HOSTS: "bf1@beamflare-1,bf2@beamflare-2,bf3@beamflare-3"
+      BEAMFLARE_API_TOKEN: "beamflare-local-token"
+    ports:
+      - "8783:8787"
+    volumes:
+      - bf_node3:/data
+
+volumes:
+  bf_node1:
+  bf_node2:
+  bf_node3:

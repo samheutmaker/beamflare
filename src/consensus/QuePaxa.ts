@@ -23,6 +23,11 @@ interface SlotRoundState {
   phase3Max?: QuePaxaProposal
 }
 
+interface SlotLock {
+  readonly round: number
+  readonly proposal: QuePaxaProposal
+}
+
 export type RecorderCall =
   | { readonly _tag: "Phase0"; readonly slot: number; readonly round: number; readonly proposal: QuePaxaProposal }
   | { readonly _tag: "Phase1"; readonly slot: number; readonly round: number; readonly proposal: QuePaxaProposal }
@@ -49,6 +54,7 @@ export interface QuePaxaStats {
 interface RecorderState {
   readonly log: DetsLog
   readonly rounds: Map<string, SlotRoundState>
+  readonly locks: Map<number, SlotLock>
   readonly onDecided: (entry: QuePaxaLogEntry) => void
 }
 
@@ -100,6 +106,7 @@ export const QuePaxaRecorderDef = GenServer.define<
     Effect.succeed({
       log,
       rounds: new Map<string, SlotRoundState>(),
+      locks: new Map<number, SlotLock>(),
       onDecided
     }),
 
@@ -115,10 +122,15 @@ export const QuePaxaRecorderDef = GenServer.define<
         return Effect.succeed(GenServer.reply({ lastSlot: state.log.lastSlot }, state))
 
       case "Decide": {
-        const isNew = state.log.appendDecided(msg.entry)
+        const ready = state.log.appendDecided(msg.entry)
         pruneSlotRounds(state.rounds, msg.entry.slot)
-        if (isNew) {
-          state.onDecided(msg.entry)
+        state.locks.delete(msg.entry.slot)
+        for (const e of ready) {
+          try {
+            state.onDecided(e)
+          } catch (err) {
+            console.error("[beamflare] QuePaxa onDecided error at slot", e.slot, err)
+          }
         }
         return Effect.succeed(GenServer.reply({ status: "ok" } as RecorderReply, state))
       }
@@ -129,8 +141,20 @@ export const QuePaxaRecorderDef = GenServer.define<
           return Effect.succeed(GenServer.reply({ status: "decided", entry: decided } as RecorderReply, state))
         }
         const rs = getRoundState(state.rounds, msg.slot, msg.round)
+        const prevLock = state.locks.get(msg.slot)
+        // Cross-round safety: if an earlier round locked a proposal (e.g. Leader fast path
+        // or Phase 1/2 quorum), force all later rounds to adopt it!
+        if (msg.round > 0 && prevLock && prevLock.round < msg.round) {
+          if (!rs.phase0First) rs.phase0First = prevLock.proposal
+          return Effect.succeed(
+            GenServer.reply({ status: "ok", proposal: prevLock.proposal } as RecorderReply, state)
+          )
+        }
         if (!rs.phase0First) {
           rs.phase0First = msg.proposal
+          if (msg.round === 0 && msg.proposal.priority === LEADER_PRIORITY) {
+            state.locks.set(msg.slot, { round: 0, proposal: msg.proposal })
+          }
         }
         return Effect.succeed(
           GenServer.reply({ status: "ok", proposal: rs.phase0First } as RecorderReply, state)
@@ -143,7 +167,16 @@ export const QuePaxaRecorderDef = GenServer.define<
           return Effect.succeed(GenServer.reply({ status: "decided", entry: decided } as RecorderReply, state))
         }
         const rs = getRoundState(state.rounds, msg.slot, msg.round)
-        rs.phase1Max = higherPriority(rs.phase1Max, msg.proposal)
+        const prevLock = state.locks.get(msg.slot)
+        const lockedEarlier = prevLock && prevLock.round < msg.round ? prevLock.proposal : undefined
+        const effective = lockedEarlier ?? msg.proposal
+        const base =
+          rs.phase1Max ??
+          (msg.round === 0 && rs.phase0First?.priority === LEADER_PRIORITY ? rs.phase0First : undefined)
+        rs.phase1Max = higherPriority(base, effective)
+        if (!prevLock || msg.round > prevLock.round || (msg.round === prevLock.round && rs.phase1Max.priority >= prevLock.proposal.priority)) {
+          state.locks.set(msg.slot, { round: msg.round, proposal: rs.phase1Max })
+        }
         return Effect.succeed(
           GenServer.reply({ status: "ok", proposal: rs.phase1Max } as RecorderReply, state)
         )
@@ -155,8 +188,14 @@ export const QuePaxaRecorderDef = GenServer.define<
           return Effect.succeed(GenServer.reply({ status: "decided", entry: decided } as RecorderReply, state))
         }
         const rs = getRoundState(state.rounds, msg.slot, msg.round)
-        rs.phase2Max = higherPriority(rs.phase2Max, msg.proposal)
-        const observed = rs.phase1Max ?? msg.proposal
+        const prevLock = state.locks.get(msg.slot)
+        const observed =
+          rs.phase1Max ??
+          (prevLock && prevLock.round <= msg.round ? prevLock.proposal : undefined)
+        if (observed) {
+          rs.phase2Max = higherPriority(rs.phase2Max, observed)
+          state.locks.set(msg.slot, { round: msg.round, proposal: rs.phase2Max })
+        }
         return Effect.succeed(
           GenServer.reply({ status: "ok", proposal: observed } as RecorderReply, state)
         )
@@ -168,7 +207,10 @@ export const QuePaxaRecorderDef = GenServer.define<
           return Effect.succeed(GenServer.reply({ status: "decided", entry: decided } as RecorderReply, state))
         }
         const rs = getRoundState(state.rounds, msg.slot, msg.round)
-        rs.phase3Max = higherPriority(rs.phase3Max, msg.proposal)
+        const prevLock = state.locks.get(msg.slot)
+        const seed = rs.phase3Max ?? rs.phase2Max ?? rs.phase1Max ?? prevLock?.proposal ?? rs.phase0First
+        rs.phase3Max = higherPriority(seed, msg.proposal)
+        state.locks.set(msg.slot, { round: msg.round, proposal: rs.phase3Max })
         return Effect.succeed(
           GenServer.reply({ status: "ok", proposal: rs.phase3Max } as RecorderReply, state)
         )
@@ -260,6 +302,7 @@ const broadcastQuorum = (
 
 export class QuePaxaEngine {
   readonly selfNode: string
+  readonly instanceId: string
   readonly log: DetsLog
   private readonly onDecided: (entry: QuePaxaLogEntry) => void
   private readonly getReplicaNodes: () => ReadonlyArray<string>
@@ -284,6 +327,7 @@ export class QuePaxaEngine {
 
   constructor(options: {
     readonly selfNode: string
+    readonly instanceId?: string
     readonly log: DetsLog
     readonly onDecided: (entry: QuePaxaLogEntry) => void
     readonly onDecision?: (info: {
@@ -298,6 +342,7 @@ export class QuePaxaEngine {
     readonly rpcTimeoutMs?: number
   }) {
     this.selfNode = options.selfNode
+    this.instanceId = options.instanceId ?? `${options.selfNode}#${crypto.randomBytes(4).toString("hex")}`
     this.log = options.log
     this.onDecided = options.onDecided
     this.onDecision = options.onDecision
@@ -307,7 +352,7 @@ export class QuePaxaEngine {
     this.getPreferredLeader =
       options.getPreferredLeader ??
       ((_slot, replicas) => replicas[0])
-    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 1500
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 5000
     this.appliedSlot = this.log.lastSlot
   }
 
@@ -342,10 +387,14 @@ export class QuePaxaEngine {
         if (Array.isArray(missing) && missing.length > 0) {
           missing.sort((a, b) => a.slot - b.slot)
           for (const entry of missing) {
-            const isNew = this.log.appendDecided(entry)
-            if (isNew) {
-              this.onDecided(entry)
-              synced++
+            const ready = this.log.appendDecided(entry)
+            for (const e of ready) {
+              try {
+                this.onDecided(e)
+                synced++
+              } catch (err) {
+                console.error("[beamflare] QuePaxa catchUp onDecided error at slot", e.slot, err)
+              }
             }
           }
         }
@@ -400,8 +449,8 @@ export class QuePaxaEngine {
       // Single-node fast path (dev / standalone mode)
       if (replicas.length === 1) {
         const entry: QuePaxaLogEntry = { slot, proposalId, scopeKey, ops, timestamp }
-        const isNew = this.log.appendDecided(entry)
-        if (isNew) this.onDecided(entry)
+        const ready = this.log.appendDecided(entry)
+        for (const e of ready) this.onDecided(e)
         this.phase0FastDecisions++
         this.roundsExecuted++
         this.onDecision?.({ slot, phase: 0, rounds: 1, scopeKey, opsCount: ops.length })
@@ -511,7 +560,13 @@ export class QuePaxaEngine {
           }
         }
 
-        if (maxP1 && maxP1.proposalId === current.proposalId) {
+        // Strict QuePaxa Phase 2 safety invariant: decide ONLY when a FULL quorum
+        // unanimously confirms `current` as its highest Phase 1 proposal!
+        const unanimousP2 =
+          p2Replies.length >= quorum &&
+          p2Replies.every((r) => r.status === "ok" && r.proposal?.proposalId === current.proposalId)
+
+        if (unanimousP2) {
           const entry = proposalToEntry(slot, current)
           await this.applyAndBroadcastDecision(replicas, entry)
           this.phase2SlowDecisions++
@@ -558,10 +613,14 @@ export class QuePaxaEngine {
     replicas: ReadonlyArray<string>,
     entry: QuePaxaLogEntry
   ): Promise<void> {
-    // 1. Persist & apply locally first
-    const isNew = this.log.appendDecided(entry)
-    if (isNew) {
-      this.onDecided(entry)
+    // 1. Persist & apply locally in strict contiguous slot order
+    const ready = this.log.appendDecided(entry)
+    for (const e of ready) {
+      try {
+        this.onDecided(e)
+      } catch (err) {
+        console.error("[beamflare] QuePaxa local onDecided error at slot", e.slot, err)
+      }
     }
 
     // 2. Replicate Decide to all peers (wait for quorum durability so a crash
