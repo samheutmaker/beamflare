@@ -7,3 +7,4 @@ dist/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+erl_crash.dump
