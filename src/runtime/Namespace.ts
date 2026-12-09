@@ -26,7 +26,12 @@ export interface LocalDispatcher {
     args: ReadonlyArray<unknown>
   ) => Promise<unknown>
   readonly getPeerEndpoint: (nodeName: string) => Promise<NodeInfo>
-  readonly recordRemoteHop: () => void
+  readonly recordRemoteHop: (info: {
+    readonly toNode: string
+    readonly bindingName: string
+    readonly objectId: string
+    readonly kind: "fetch" | "rpc" | "ws"
+  }) => void
 }
 
 const toRequest = (requestOrUrl: Request | URL | string, init?: RequestInit): Request => {
@@ -67,11 +72,10 @@ export const createNamespace = (
         return await dispatcher.fetchLocal(bindingName, id, req)
       }
 
-      dispatcher.recordRemoteHop()
-
       // Remote WebSocket upgrade: return a transparent proxy marker to the HTTP/WS Gateway
       // so the client TCP socket pipes directly to the owning node's live DO actor!
       if ((req.headers.get("upgrade") || "").toLowerCase() === "websocket") {
+        dispatcher.recordRemoteHop({ toNode: ownerNode, bindingName, objectId: idHex, kind: "ws" })
         const peer = await dispatcher.getPeerEndpoint(ownerNode)
         const proxyRes = new Response(null, { status: 200 })
         Object.defineProperty(proxyRes, "status", { value: 101 })
@@ -84,6 +88,8 @@ export const createNamespace = (
         })
         return proxyRes
       }
+
+      dispatcher.recordRemoteHop({ toNode: ownerNode, bindingName, objectId: idHex, kind: "fetch" })
 
       // Remote HTTP fetch over Distributed Erlang (`disterl`) via NodeRouter GenServer!
       const serializedReq = await serializeRequest(req)
@@ -129,7 +135,7 @@ export const createNamespace = (
             return await dispatcher.rpcLocal(bindingName, id, method, args)
           }
 
-          dispatcher.recordRemoteHop()
+          dispatcher.recordRemoteHop({ toNode: ownerNode, bindingName, objectId: idHex, kind: "rpc" })
 
           const msg: NodeRouterCall = {
             _tag: "Rpc",

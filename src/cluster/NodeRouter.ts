@@ -34,6 +34,7 @@ export type NodeRouterCall =
   }
   | { readonly _tag: "DeployBundle"; readonly payload: RemoteDeployPayload }
   | { readonly _tag: "GetInfo" }
+  | { readonly _tag: "GetFullStatus" }
 
 export interface NodeInfo {
   readonly node: string
@@ -58,6 +59,7 @@ export interface NodeRouterHandlers {
   ) => Promise<unknown>
   readonly handleRemoteDeploy?: (payload: RemoteDeployPayload) => Promise<void>
   readonly getNodeInfo: () => NodeInfo
+  readonly getFullStatus?: () => Record<string, unknown>
 }
 
 export const NodeRouterDef = GenServer.define<
@@ -74,6 +76,11 @@ export const NodeRouterDef = GenServer.define<
     switch (msg._tag) {
       case "GetInfo":
         return Effect.succeed(GenServer.reply(handlers.getNodeInfo(), handlers))
+
+      case "GetFullStatus":
+        return Effect.succeed(
+          GenServer.reply(handlers.getFullStatus ? handlers.getFullStatus() : handlers.getNodeInfo(), handlers)
+        )
 
       case "Fetch":
         return Effect.tryPromise({

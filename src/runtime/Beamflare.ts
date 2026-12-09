@@ -20,6 +20,7 @@ import {
   QuePaxaRecorderDef,
   type QuePaxaStats
 } from "../consensus/QuePaxa"
+import { BeamflareEventBus } from "../observability/EventBus"
 import { QuePaxaStateMachine } from "../storage/ReplicatedStorage"
 import type {
   BeamflareConfig,
@@ -31,6 +32,7 @@ import type {
 } from "../types"
 import { installCloudflareGlobals } from "../ws/WebSocketPair"
 import {
+  type ActorSummary,
   type DoActorCall,
   DurableObjectActorDef,
   type QuePaxaContext
@@ -79,7 +81,13 @@ export const start = (
     const storageEngine: "quepaxa" | "sqlite" =
       config.storageEngine ?? (config.cluster && config.cluster.strategy !== "none" ? "quepaxa" : "sqlite")
 
-    // 1. Optional distributed Erlang Cluster topology manager
+    // 1. OTP DynamicSupervisor + ETS metrics & peer cache
+    const objectSup = yield* DynamicSupervisor.startLink({
+      maxRestarts: 25,
+      maxSeconds: 5
+    }).pipe(Effect.mapError((e) => new Error(e.message)))
+
+    // 2. Optional distributed Erlang Cluster topology manager (supervised under objectSup!)
     const clusterCfg = config.cluster
     if (clusterCfg && clusterCfg.strategy !== "none") {
       const interval = clusterCfg.pollingIntervalMs ?? 200
@@ -96,16 +104,11 @@ export const start = (
             pollingInterval: interval
           })
 
-      yield* Cluster.startLink({ topologies: { beamflare: strategy } }).pipe(
-        Effect.mapError((e) => new Error(e.message))
-      )
+      yield* DynamicSupervisor.startChild(
+        objectSup,
+        Cluster.childSpec({ topologies: { beamflare: strategy } })
+      ).pipe(Effect.mapError((e) => new Error(e.message)))
     }
-
-    // 2. OTP DynamicSupervisor + ETS metrics & peer cache
-    const objectSup = yield* DynamicSupervisor.startLink({
-      maxRestarts: 25,
-      maxSeconds: 5
-    }).pipe(Effect.mapError((e) => new Error(e.message)))
 
     const metrics = yield* ETS.make<string, number>({ type: "set" }).pipe(
       Effect.mapError((e) => new Error(e.message))
@@ -122,14 +125,22 @@ export const start = (
 
     // Map "<bindingName>:<idHex>" -> registered local GenServer name ("bf_do_<nonce>_<binding>_<hex>")
     const localActors = new Map<string, string>()
+    const actorSummaries = new Map<string, () => ActorSummary>()
     const env: Record<string, unknown> = { ...(config.vars ?? {}) }
     const deployedScripts = new Map<string, DeployedScriptRecord>()
-    let activeWorker: { readonly worker: NonNullable<BeamflareConfig["worker"]>; readonly env: Record<string, unknown> } | undefined =
-      config.worker ? { worker: config.worker, env } : undefined
-    let activeScriptName: string | undefined = undefined
+    let activeWorker:
+      | { readonly scriptName: string; readonly worker: NonNullable<BeamflareConfig["worker"]>; readonly env: Record<string, unknown> }
+      | undefined = config.worker ? { scriptName: "default", worker: config.worker, env } : undefined
+    let activeScriptName: string | undefined = config.worker ? "default" : undefined
     const selfNode = yield* Cluster.self
     let boundPort = requestedPort
     const instanceNonce = Math.random().toString(36).slice(2, 8)
+
+    // 2a. Cluster-wide EventBus (pgBroadcast) powering /__beamflare/dashboard & `wrangler tail`
+    const eventBus = yield* Effect.acquireRelease(
+      Effect.sync(() => new BeamflareEventBus(selfNode)),
+      (bus) => Effect.sync(() => bus.close())
+    )
 
     // 2b. Optional QuePaxa Consensus Engine (ETS ordered_set + per-node local otp:dets + disterl)
     let quepaxaCtx: QuePaxaContext | undefined = undefined
@@ -159,7 +170,14 @@ export const start = (
       const engine = new QuePaxaEngine({
         selfNode,
         log: detsLog,
-        onDecided
+        onDecided,
+        onDecision: (info) => {
+          eventBus.emit(
+            "quepaxa_decision",
+            `slot #${info.slot} decided in Phase ${info.phase} (${info.phase === 0 ? "1-RTT fast" : "3-RTT slow"}, ${info.opsCount} op${info.opsCount === 1 ? "" : "s"}) [${info.scopeKey.slice(0, 24)}]`,
+            info
+          )
+        }
       })
       quepaxaCtx = { engine, sm }
     }
@@ -191,7 +209,15 @@ export const start = (
             ctor: binding.constructor,
             env,
             dataDir,
-            quepaxa: quepaxaCtx
+            quepaxa: quepaxaCtx,
+            onSummaryRegistered: (k, getter) => actorSummaries.set(k, getter),
+            onSummaryRemoved: (k) => actorSummaries.delete(k),
+            onAlarmFired: (bName, objId) => {
+              eventBus.emit("alarm_fired", `alarm() fired on ${bName}/${objId.slice(0, 10)}`, {
+                bindingName: bName,
+                objectId: objId
+              })
+            }
           },
           { id: actorName, name: actorName, restart: "transient" }
         )
@@ -199,6 +225,11 @@ export const start = (
       await Effect.runPromise(DynamicSupervisor.startChild(objectSup, spec))
       localActors.set(key, actorName)
       await Effect.runPromise(ETS.updateCounter(metrics, "objects_spawned", 1, 0).pipe(Effect.ignore))
+      eventBus.emit("do_spawn", `spawned ${bindingName}/${id.name ?? id.toString().slice(0, 12)}`, {
+        bindingName,
+        objectId: id.toString(),
+        name: id.name
+      })
       return actorName
     }
 
@@ -270,10 +301,15 @@ export const start = (
       fetchLocal,
       rpcLocal,
       getPeerEndpoint,
-      recordRemoteHop: () => {
+      recordRemoteHop: (info) => {
         try {
           metrics.raw.updateCounter("remote_hops", 1, 0)
         } catch {}
+        eventBus.emit(
+          "remote_hop",
+          `${info.kind.toUpperCase()} ${info.bindingName}/${info.objectId.slice(0, 8)} -> ${info.toNode.split("@")[0]}`,
+          { fromNode: selfNode, ...info }
+        )
       }
     }
 
@@ -290,6 +326,7 @@ export const start = (
         for (const [key, actorName] of [...localActors.entries()]) {
           if (key.startsWith(prefix)) {
             localActors.delete(key)
+            actorSummaries.delete(key)
             await Effect.runPromise(GenServer.stopServer(actorName).pipe(Effect.ignore))
           }
         }
@@ -299,7 +336,7 @@ export const start = (
       }
       deployedScripts.set(record.scriptName, record)
       activeScriptName = record.scriptName
-      activeWorker = { worker: record.worker, env }
+      activeWorker = { scriptName: record.scriptName, worker: record.worker, env }
     }
 
     const handleRemoteDeploy = async (payload: RemoteDeployPayload): Promise<void> => {
@@ -338,6 +375,16 @@ export const start = (
     const wranglerCallbacks: WranglerDeployCallbacks = {
       onDeployed: async (record) => {
         await activateDeployedRecord(record)
+        eventBus.emit(
+          "wrangler_deploy",
+          `deployed '${record.scriptName}' v${record.version} (${record.beamFiles.length} .beam modules)`,
+          {
+            scriptName: record.scriptName,
+            version: record.version,
+            beamCount: record.beamFiles.length,
+            durableObjects: record.durableObjects.map((d) => `${d.name}:${d.className}`)
+          }
+        )
         // Replicate compiled .beam bundle to all live peer nodes in the BEAM cluster!
         const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
         if (peers.length > 0) {
@@ -366,29 +413,18 @@ export const start = (
         }
       },
       getDeployed: (scriptName) => deployedScripts.get(scriptName),
-      listDeployed: () => [...deployedScripts.values()]
+      listDeployed: () => [...deployedScripts.values()],
+      getTailWsUrl: (tailId) => `ws://${advertiseHost}:${boundPort}/__beamflare/tail/${tailId}`
     }
-
-    // 3. Register cross-node `beamflare_node_router` GenServer (for disterl calls from peers)
-    yield* GenServer.startLink(
-      NodeRouterDef,
-      {
-        handleLocalFetchSerialized: fetchLocalSerialized,
-        handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
-          rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
-        handleRemoteDeploy,
-        getNodeInfo: () => ({
-          node: selfNode,
-          httpHost: advertiseHost,
-          httpPort: boundPort,
-          activeObjects: localActors.size
-        })
-      },
-      { name: NODE_ROUTER_NAME }
-    ).pipe(Effect.mapError((e) => new Error(e.message)))
 
     const getStatus = () => {
       const liveNodes = getLiveClusterNodes()
+      const objects: Array<ActorSummary> = []
+      for (const getter of actorSummaries.values()) {
+        try {
+          objects.push(getter())
+        } catch {}
+      }
       return {
         node: selfNode,
         peers: liveNodes.filter((n) => n !== selfNode),
@@ -405,12 +441,72 @@ export const start = (
           durableObjects: s.durableObjects.map((d) => `${d.name}:${d.className}`)
         })),
         activeObjects: localActors.size,
+        objects,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
         totalRequests: metrics.raw.get("total_requests") ?? 0,
         remoteHops: metrics.raw.get("remote_hops") ?? 0,
         bindings: [...bindingsByName.values()].map((b) => ({ name: b.name, className: b.className }))
       }
     }
+
+    const getClusterSnapshot = async (): Promise<Record<string, unknown>> => {
+      const localStatus = getStatus()
+      const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+      const peerStatuses = await Promise.all(
+        peers.map((peer) =>
+          Effect.runPromise(
+            GenServer.call<Record<string, unknown>, NodeRouterCall, Error>(
+              { name: NODE_ROUTER_NAME, node: peer },
+              { _tag: "GetFullStatus" },
+              { timeout: "2 seconds" }
+            ).pipe(Effect.catch(() => Effect.succeed(null)))
+          )
+        )
+      )
+      const nodes = [localStatus, ...peerStatuses.filter((s): s is Record<string, unknown> => s !== null)].sort(
+        (a, b) => String(a.node).localeCompare(String(b.node))
+      )
+      return {
+        selfNode,
+        storageEngine,
+        timestamp: Date.now(),
+        nodes,
+        recentEvents: eventBus.recent(100)
+      }
+    }
+
+    const resolveShard = (binding: string, name: string): Record<string, unknown> => {
+      const hex = /^[0-9a-f]{64}$/i.test(name)
+        ? name.toLowerCase()
+        : BeamflareDurableObjectId.fromName(binding, name).toString()
+      const liveNodes = getLiveClusterNodes()
+      return {
+        binding,
+        name,
+        objectId: hex,
+        ownerNode: ownerFor(binding, hex, liveNodes),
+        liveNodes
+      }
+    }
+
+    // 3. Register cross-node `beamflare_node_router` GenServer (for disterl calls from peers)
+    yield* GenServer.startLink(
+      NodeRouterDef,
+      {
+        handleLocalFetchSerialized: fetchLocalSerialized,
+        handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
+          rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
+        handleRemoteDeploy,
+        getNodeInfo: () => ({
+          node: selfNode,
+          httpHost: advertiseHost,
+          httpPort: boundPort,
+          activeObjects: localActors.size
+        }),
+        getFullStatus: getStatus
+      },
+      { name: NODE_ROUTER_NAME }
+    ).pipe(Effect.mapError((e) => new Error(e.message)))
 
     // 4. Start HTTP/1.1 + RFC 6455 WebSocket Gateway (auto-closed on Scope exit)
     const gateway = yield* Effect.acquireRelease(
@@ -422,12 +518,15 @@ export const start = (
             getWorker: (scriptName) => {
               if (scriptName) {
                 const rec = deployedScripts.get(scriptName)
-                return rec ? { worker: rec.worker, env } : undefined
+                return rec ? { scriptName: rec.scriptName, worker: rec.worker, env } : undefined
               }
               return activeWorker
             },
             wranglerCallbacks,
+            eventBus,
             getStatus,
+            getClusterSnapshot,
+            resolveShard,
             onRequest: () => {
               try {
                 metrics.raw.updateCounter("total_requests", 1, 0)

@@ -273,10 +273,26 @@ export class QuePaxaEngine {
   private appliedSlot = 0
   private proposeQueue: Promise<void> = Promise.resolve()
 
+  private readonly selfNodeInternal?: string
+  private readonly onDecision?: (info: {
+    readonly slot: number
+    readonly phase: 0 | 2
+    readonly rounds: number
+    readonly scopeKey: string
+    readonly opsCount: number
+  }) => void
+
   constructor(options: {
     readonly selfNode: string
     readonly log: DetsLog
     readonly onDecided: (entry: QuePaxaLogEntry) => void
+    readonly onDecision?: (info: {
+      readonly slot: number
+      readonly phase: 0 | 2
+      readonly rounds: number
+      readonly scopeKey: string
+      readonly opsCount: number
+    }) => void
     readonly getReplicaNodes?: () => ReadonlyArray<string>
     readonly getPreferredLeader?: (slot: number, replicas: ReadonlyArray<string>) => string
     readonly rpcTimeoutMs?: number
@@ -284,6 +300,7 @@ export class QuePaxaEngine {
     this.selfNode = options.selfNode
     this.log = options.log
     this.onDecided = options.onDecided
+    this.onDecision = options.onDecision
     this.getReplicaNodes =
       options.getReplicaNodes ??
       (() => [RawCluster.self(), ...RawCluster.nodes()].sort())
@@ -387,6 +404,7 @@ export class QuePaxaEngine {
         if (isNew) this.onDecided(entry)
         this.phase0FastDecisions++
         this.roundsExecuted++
+        this.onDecision?.({ slot, phase: 0, rounds: 1, scopeKey, opsCount: ops.length })
         return { entry, decidedPhase: 0, rounds: 1 }
       }
 
@@ -439,6 +457,7 @@ export class QuePaxaEngine {
           const entry = proposalToEntry(slot, current)
           await this.applyAndBroadcastDecision(replicas, entry)
           this.phase0FastDecisions++
+          this.onDecision?.({ slot, phase: 0, rounds: 1, scopeKey: entry.scopeKey, opsCount: entry.ops.length })
           return { entry, decidedPhase: 0, rounds: 1 }
         }
 
@@ -496,6 +515,7 @@ export class QuePaxaEngine {
           const entry = proposalToEntry(slot, current)
           await this.applyAndBroadcastDecision(replicas, entry)
           this.phase2SlowDecisions++
+          this.onDecision?.({ slot, phase: 2, rounds: round + 1, scopeKey: entry.scopeKey, opsCount: entry.ops.length })
           if (entry.proposalId === proposalId) {
             return { entry, decidedPhase: 2, rounds: round + 1 }
           }

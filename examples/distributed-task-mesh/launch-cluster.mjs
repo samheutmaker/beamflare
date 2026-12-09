@@ -13,10 +13,12 @@ const COOKIE = "beamflare_demo_cookie"
 
 console.log(`Launching 3-node beamflare cluster (dataDir=${DATA_DIR})...`)
 const children = PORTS.map((port, idx) => {
-  const sname = `${PREFIX}${idx + 1}`
+  const nodeName = `${PREFIX}${idx + 1}@127.0.0.1`
+  const nodeDataDir = path.join(DATA_DIR, `node-${idx + 1}`)
+  fs.mkdirSync(nodeDataDir, { recursive: true })
   const p = spawn(
     "tsbeam",
-    ["run", "--sname", sname, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
+    ["run", "--name", nodeName, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
     {
       cwd: process.cwd(),
       env: {
@@ -24,7 +26,8 @@ const children = PORTS.map((port, idx) => {
         TSBEAM_RUNTIME_DIR,
         PORT: String(port),
         HOST: "127.0.0.1",
-        DATA_DIR,
+        DATA_DIR: nodeDataDir,
+        STORAGE_ENGINE: "quepaxa",
         CLUSTER_PREFIX: PREFIX
       },
       stdio: "inherit",

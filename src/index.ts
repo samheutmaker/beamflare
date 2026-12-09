@@ -21,6 +21,14 @@ export {
   QuePaxaStateMachine
 } from "./storage/ReplicatedStorage"
 export { BeamflareSqliteStorage } from "./storage/SqliteStorage"
+export {
+  BeamflareEventBus,
+  EVENTS_PG_GROUP,
+  type BeamflareEvent,
+  type BeamflareEventKind,
+  type CloudflareTraceItem
+} from "./observability/EventBus"
+export { DASHBOARD_HTML } from "./observability/DashboardHtml"
 export { connectWebSocket, type SimpleWebSocketClient } from "./ws/rfc6455"
 export {
   BeamflareWebSocket,

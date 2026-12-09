@@ -126,17 +126,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 async function waitForStatus(port, pred, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs
+  let lastData = null
   while (Date.now() < deadline) {
     try {
       const r = await fetch(`http://127.0.0.1:${port}/__beamflare/status`)
       if (r.ok) {
         const data = await r.json()
+        lastData = data
         if (pred(data)) return data
       }
     } catch {}
     await sleep(150)
   }
-  throw new Error(`Timed out waiting for node on port ${port}`)
+  throw new Error(`Timed out waiting for node on port ${port} (last status: ${JSON.stringify(lastData)})`)
 }
 
 async function main() {
@@ -162,13 +164,13 @@ async function main() {
     //    EACH node gets its OWN private local DATA_DIR (ZERO shared filesystem!)
     console.log("1. Launching 3 distributed BEAM nodes (QuePaxa + ETS + per-node DETS, ZERO shared disk)...")
     for (let i = 0; i < PORTS.length; i++) {
-      const sname = `${PREFIX}${i + 1}`
+      const nodeName = `${PREFIX}${i + 1}@127.0.0.1`
       const port = PORTS[i]
       const nodeDataDir = path.join(dataDir, `node-${i + 1}`)
       fs.mkdirSync(nodeDataDir, { recursive: true })
       const child = spawn(
         "tsbeam",
-        ["run", "--sname", sname, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
+        ["run", "--name", nodeName, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
         {
           cwd: process.cwd(),
           env: {

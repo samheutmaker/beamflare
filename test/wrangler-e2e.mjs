@@ -54,7 +54,7 @@ async function main() {
       fs.mkdirSync(nodeData, { recursive: true })
       const child = spawn(
         "tsbeam",
-        ["run", "--sname", `${PREFIX}${i + 1}`, "--cookie", COOKIE, "src/server.ts"],
+        ["run", "--name", `${PREFIX}${i + 1}@127.0.0.1`, "--cookie", COOKIE, "src/server.ts"],
         {
           cwd: process.cwd(),
           env: {

@@ -1,18 +1,33 @@
 import net from "node:net"
 import { handleWranglerApiRequest, type WranglerDeployCallbacks } from "../api/WranglerApi"
+import { DASHBOARD_HTML } from "../observability/DashboardHtml"
+import type { BeamflareEventBus, CloudflareTraceItem } from "../observability/EventBus"
 import type { ExecutionContext, WorkerHandler } from "../types"
-import { computeAcceptKey } from "../ws/rfc6455"
+import {
+  computeAcceptKey,
+  encodeCloseFrame,
+  encodeFrame,
+  FrameDecoder,
+  OPCODE_CLOSE,
+  OPCODE_PING,
+  OPCODE_PONG,
+  OPCODE_TEXT
+} from "../ws/rfc6455"
 import type { BeamflareWebSocket } from "../ws/WebSocketPair"
 
 export interface GatewayOptions {
   readonly host: string
   readonly port: number
   readonly getWorker: (scriptName?: string) => {
+    readonly scriptName: string
     readonly worker: WorkerHandler<any>
     readonly env: Record<string, unknown>
   } | undefined
   readonly wranglerCallbacks?: WranglerDeployCallbacks
+  readonly eventBus?: BeamflareEventBus
   readonly getStatus: () => Record<string, unknown>
+  readonly getClusterSnapshot: () => Promise<Record<string, unknown>>
+  readonly resolveShard: (binding: string, name: string) => Record<string, unknown>
   readonly onRequest: () => void
 }
 
@@ -138,8 +153,10 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           const hostHeader = parsed.headers["host"] || `${options.host}:${options.port}`
           const fullUrl = `http://${hostHeader}${parsed.rawPath}`
 
-          // Built-in Beamflare cluster status endpoint
-          if (parsed.method === "GET" && parsed.rawPath === "/__beamflare/status") {
+          // Built-in Beamflare control-plane endpoints (status, cluster, shard, dashboard, WS streams)
+          const urlPathname = parsed.rawPath.split("?")[0]
+
+          if (parsed.method === "GET" && urlPathname === "/__beamflare/status") {
             const payload = Buffer.from(JSON.stringify(options.getStatus()), "utf8")
             socket.write(
               `HTTP/1.1 200 OK\r\n` +
@@ -152,8 +169,163 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             return
           }
 
-          // Built-in Cloudflare Workers v4 API (`CLOUDFLARE_API_BASE_URL=http://host:port/client/v4 wrangler deploy`)
-          const urlPathname = parsed.rawPath.split("?")[0]
+          if (parsed.method === "GET" && urlPathname === "/__beamflare/dashboard") {
+            const payload = Buffer.from(DASHBOARD_HTML, "utf8")
+            socket.write(
+              `HTTP/1.1 200 OK\r\n` +
+              `Content-Type: text/html; charset=utf-8\r\n` +
+              `Content-Length: ${payload.length}\r\n` +
+              `Connection: close\r\n\r\n`
+            )
+            socket.end(payload)
+            upgraded = true
+            return
+          }
+
+          if (parsed.method === "GET" && urlPathname === "/__beamflare/cluster") {
+            const snap = await options.getClusterSnapshot()
+            const payload = Buffer.from(JSON.stringify(snap), "utf8")
+            socket.write(
+              `HTTP/1.1 200 OK\r\n` +
+              `Content-Type: application/json\r\n` +
+              `Content-Length: ${payload.length}\r\n` +
+              `Connection: close\r\n\r\n`
+            )
+            socket.end(payload)
+            upgraded = true
+            return
+          }
+
+          if (parsed.method === "GET" && urlPathname === "/__beamflare/shard") {
+            const u = new URL(fullUrl)
+            const binding = u.searchParams.get("binding") || ""
+            const name = u.searchParams.get("name") || ""
+            const result = options.resolveShard(binding, name)
+            const payload = Buffer.from(JSON.stringify(result), "utf8")
+            socket.write(
+              `HTTP/1.1 200 OK\r\n` +
+              `Content-Type: application/json\r\n` +
+              `Content-Length: ${payload.length}\r\n` +
+              `Connection: close\r\n\r\n`
+            )
+            socket.end(payload)
+            upgraded = true
+            return
+          }
+
+          // Live Dashboard WebSocket stream (`WS /__beamflare/events`)
+          if (
+            urlPathname === "/__beamflare/events" &&
+            (parsed.headers["upgrade"] || "").toLowerCase() === "websocket"
+          ) {
+            const wsKey = parsed.headers["sec-websocket-key"]
+            if (!wsKey || !options.eventBus) {
+              socket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+              upgraded = true
+              return
+            }
+            upgraded = true
+            const accept = computeAcceptKey(wsKey)
+            socket.write(
+              `HTTP/1.1 101 Switching Protocols\r\n` +
+              `Upgrade: websocket\r\n` +
+              `Connection: Upgrade\r\n` +
+              `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+            )
+
+            const sendJson = (obj: unknown) => {
+              if (socket.destroyed) return
+              try {
+                socket.write(encodeFrame(OPCODE_TEXT, Buffer.from(JSON.stringify(obj), "utf8"), false))
+              } catch {}
+            }
+
+            // Send initial cluster snapshot immediately
+            options.getClusterSnapshot().then((snapshot) => sendJson({ type: "snapshot", snapshot })).catch(() => {})
+
+            const unsub = options.eventBus.subscribe((event) => {
+              sendJson({ type: "event", event })
+            })
+
+            const decoder = new FrameDecoder()
+            const handleFrameBuf = (chunk: Buffer) => {
+              for (const f of decoder.push(chunk)) {
+                if (f.opcode === OPCODE_PING && !socket.destroyed) {
+                  socket.write(encodeFrame(OPCODE_PONG, f.payload, false))
+                } else if (f.opcode === OPCODE_CLOSE) {
+                  unsub()
+                  if (!socket.destroyed) {
+                    try {
+                      socket.write(encodeCloseFrame(1000, "", false))
+                      socket.end()
+                    } catch {}
+                  }
+                }
+              }
+            }
+            if (leftover.length > 0) handleFrameBuf(leftover)
+            socket.on("data", (c: Buffer) => handleFrameBuf(Buffer.from(c)))
+            socket.on("close", unsub)
+            socket.on("error", unsub)
+            return
+          }
+
+          // Official `wrangler tail` WebSocket stream (`WS /__beamflare/tail/:tailId`, protocol `trace-v1`)
+          if (
+            urlPathname.startsWith("/__beamflare/tail/") &&
+            (parsed.headers["upgrade"] || "").toLowerCase() === "websocket"
+          ) {
+            const wsKey = parsed.headers["sec-websocket-key"]
+            if (!wsKey || !options.eventBus) {
+              socket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+              upgraded = true
+              return
+            }
+            upgraded = true
+            const accept = computeAcceptKey(wsKey)
+            const reqProto = parsed.headers["sec-websocket-protocol"] || ""
+            const protoHeader = reqProto.includes("trace-v1")
+              ? "Sec-WebSocket-Protocol: trace-v1\r\n"
+              : ""
+            socket.write(
+              `HTTP/1.1 101 Switching Protocols\r\n` +
+              `Upgrade: websocket\r\n` +
+              `Connection: Upgrade\r\n` +
+              protoHeader +
+              `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+            )
+
+            const unsub = options.eventBus.subscribeTraces((trace: CloudflareTraceItem) => {
+              if (socket.destroyed) return
+              try {
+                socket.write(encodeFrame(OPCODE_TEXT, Buffer.from(JSON.stringify(trace), "utf8"), false))
+              } catch {}
+            })
+
+            const decoder = new FrameDecoder()
+            const handleFrameBuf = (chunk: Buffer) => {
+              for (const f of decoder.push(chunk)) {
+                if (f.opcode === OPCODE_PING && !socket.destroyed) {
+                  socket.write(encodeFrame(OPCODE_PONG, f.payload, false))
+                } else if (f.opcode === OPCODE_CLOSE) {
+                  unsub()
+                  if (!socket.destroyed) {
+                    try {
+                      socket.write(encodeCloseFrame(1000, "", false))
+                      socket.end()
+                    } catch {}
+                  }
+                }
+              }
+            }
+            if (leftover.length > 0) handleFrameBuf(leftover)
+            socket.on("data", (c: Buffer) => handleFrameBuf(Buffer.from(c)))
+            socket.on("close", unsub)
+            socket.on("error", unsub)
+            return
+          }
+
+          // Built-in Cloudflare Workers v4 API (`CLOUDFLARE_API_BASE_URL=http://host:port/client/v4 wrangler deploy|tail`)
           if (
             options.wranglerCallbacks &&
             (urlPathname.startsWith("/client/v4/") || urlPathname.startsWith("/accounts/"))
@@ -228,7 +400,47 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             passThroughOnException() {}
           }
 
+          const reqStart = Date.now()
           const response = await active.worker.fetch(request, active.env, ctx)
+          const durationMs = Math.max(0, Date.now() - reqStart)
+
+          if (options.eventBus) {
+            const headerObj: Record<string, string> = {}
+            for (const [k, v] of parsed.headerEntries) headerObj[k.toLowerCase()] = v
+            const trace: CloudflareTraceItem = {
+              outcome: response.status >= 500 ? "exception" : "ok",
+              scriptName: active.scriptName,
+              exceptions: [],
+              logs: [
+                {
+                  message: [`${parsed.method} ${effectivePath} -> ${response.status} (${durationMs}ms)`],
+                  level: "log",
+                  timestamp: Date.now()
+                }
+              ],
+              eventTimestamp: reqStart,
+              event: {
+                request: {
+                  url: effectiveUrl,
+                  method: parsed.method,
+                  headers: headerObj
+                },
+                response: { status: response.status || 200 }
+              }
+            }
+            options.eventBus.emit(
+              "http_request",
+              `${parsed.method} ${effectivePath} -> ${response.status || 200} (${durationMs}ms)`,
+              {
+                method: parsed.method,
+                path: effectivePath,
+                status: response.status || 200,
+                durationMs,
+                scriptName: active.scriptName
+              },
+              trace
+            )
+          }
 
           // Case 1: Cross-node WebSocket proxy (owner Durable Object lives on a remote BEAM node)
           const proxyTarget = (response as any).__beamflareProxy as

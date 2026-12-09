@@ -32,6 +32,7 @@ export interface WranglerDeployCallbacks {
   readonly onDeployed: (record: DeployedScriptRecord) => Promise<void>
   readonly getDeployed: (scriptName: string) => DeployedScriptRecord | undefined
   readonly listDeployed: () => ReadonlyArray<DeployedScriptRecord>
+  readonly getTailWsUrl: (tailId: string, scriptName: string) => string
 }
 
 // ===========================================================================
@@ -334,6 +335,24 @@ export const handleWranglerApiRequest = async (
   // GET|POST /workers/scripts/:name/subdomain
   if (/^scripts\/[^/]+\/subdomain$/.test(sub)) {
     return ok({ enabled: true, previews_enabled: false })
+  }
+
+  // POST /workers/scripts/:name/tails  (official `wrangler tail` session creation!)
+  const createTailMatch = sub.match(/^scripts\/([^/]+)\/tails$/)
+  if (method === "POST" && createTailMatch) {
+    const scriptName = decodeURIComponent(createTailMatch[1])
+    const tailId = `tail-${crypto.randomBytes(8).toString("hex")}`
+    const url = callbacks.getTailWsUrl(tailId, scriptName)
+    return ok({
+      id: tailId,
+      url,
+      expires_at: new Date(Date.now() + 6 * 3600 * 1000).toISOString()
+    })
+  }
+
+  // DELETE /workers/scripts/:name/tails/:tailId  (official `wrangler tail` cleanup!)
+  if (method === "DELETE" && /^scripts\/[^/]+\/tails\/[^/]+$/.test(sub)) {
+    return ok(null)
   }
 
   // GET /workers/scripts/:name/routes

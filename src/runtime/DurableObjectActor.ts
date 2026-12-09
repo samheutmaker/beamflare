@@ -91,6 +91,15 @@ export const deserializeResponse = (s: SerializedResponse): Response => {
 // Durable Object Instance Runtime Container
 // ===========================================================================
 
+export interface ActorSummary {
+  readonly bindingName: string
+  readonly id: string
+  readonly name?: string
+  readonly activeWebSockets: number
+  readonly databaseSize: number
+  readonly pendingAlarm: number | null
+}
+
 export interface DurableObjectHost {
   readonly bindingName: string
   readonly id: DurableObjectId
@@ -98,6 +107,7 @@ export interface DurableObjectHost {
   readonly instance: DurableObjectInstance
   readonly invokeFetch: (req: Request) => Promise<Response>
   readonly invokeRpc: (method: string, args: ReadonlyArray<unknown>) => Promise<unknown>
+  readonly getSummary: () => ActorSummary
   readonly close: () => void
 }
 
@@ -113,6 +123,9 @@ export const createDurableObjectHost = (options: {
   readonly env: Record<string, unknown>
   readonly dataDir: string
   readonly quepaxa?: QuePaxaContext
+  readonly onSummaryRegistered?: (key: string, getSummary: () => ActorSummary) => void
+  readonly onSummaryRemoved?: (key: string) => void
+  readonly onAlarmFired?: (bindingName: string, id: string) => void
 }): DurableObjectHost => {
   const scopeKey = `${options.bindingName}:${options.id.toString()}`
   const dbPath = options.dataDir === ":memory:"
@@ -154,6 +167,7 @@ export const createDurableObjectHost = (options: {
       storage.clearAlarmSync()
       if (typeof instance.alarm === "function") {
         void enqueueExclusive(async () => {
+          options.onAlarmFired?.(options.bindingName, options.id.toString())
           await instance.alarm!()
           await flushIfNeeded()
         }).catch((err) => {
@@ -240,6 +254,17 @@ export const createDurableObjectHost = (options: {
     scheduleAlarmTimer(existingAlarm)
   }
 
+  const getSummary = (): ActorSummary => ({
+    bindingName: options.bindingName,
+    id: options.id.toString(),
+    name: options.id.name,
+    activeWebSockets: activeWebSockets.size,
+    databaseSize: storage.sql.databaseSize,
+    pendingAlarm: storage.getAlarmSync()
+  })
+
+  options.onSummaryRegistered?.(scopeKey, getSummary)
+
   return {
     bindingName: options.bindingName,
     id: options.id,
@@ -271,7 +296,10 @@ export const createDurableObjectHost = (options: {
       })
     },
 
+    getSummary,
+
     close(): void {
+      options.onSummaryRemoved?.(scopeKey)
       if (alarmTimer !== null) {
         clearTimeout(alarmTimer)
         alarmTimer = null
@@ -304,6 +332,9 @@ export interface DoActorInit {
   readonly env: Record<string, unknown>
   readonly dataDir: string
   readonly quepaxa?: QuePaxaContext
+  readonly onSummaryRegistered?: (key: string, getSummary: () => ActorSummary) => void
+  readonly onSummaryRemoved?: (key: string) => void
+  readonly onAlarmFired?: (bindingName: string, id: string) => void
 }
 
 export const DurableObjectActorDef = GenServer.define<
