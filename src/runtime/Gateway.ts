@@ -766,9 +766,25 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             let headOut = `HTTP/1.1 ${status} ${statusText}\r\n`
             response.headers.forEach((v, k) => {
               const lower = k.toLowerCase()
-              if (lower === "transfer-encoding" || lower === "content-length" || lower === "connection") return
+              if (
+                lower === "transfer-encoding" ||
+                lower === "content-length" ||
+                lower === "connection" ||
+                lower === "set-cookie"
+              ) {
+                return
+              }
               headOut += `${k}: ${v}\r\n`
             })
+            const streamSetCookies: ReadonlyArray<string> =
+              typeof (response.headers as any).getSetCookie === "function"
+                ? (response.headers as any).getSetCookie()
+                : response.headers.get("set-cookie")
+                ? [response.headers.get("set-cookie")!]
+                : []
+            for (const sc of streamSetCookies) {
+              headOut += `Set-Cookie: ${sc}\r\n`
+            }
             headOut += `Transfer-Encoding: chunked\r\n`
             headOut += parsed.keepAlive
               ? `Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n`
@@ -828,10 +844,26 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           let hasContentLength = false
           response.headers.forEach((v, k) => {
             const lower = k.toLowerCase()
-            if (lower === "transfer-encoding" || lower === "connection" || lower === "keep-alive") return
+            if (
+              lower === "transfer-encoding" ||
+              lower === "connection" ||
+              lower === "keep-alive" ||
+              lower === "set-cookie"
+            ) {
+              return
+            }
             if (lower === "content-length") hasContentLength = true
             headOut += `${k}: ${v}\r\n`
           })
+          const stdSetCookies: ReadonlyArray<string> =
+            typeof (response.headers as any).getSetCookie === "function"
+              ? (response.headers as any).getSetCookie()
+              : response.headers.get("set-cookie")
+              ? [response.headers.get("set-cookie")!]
+              : []
+          for (const sc of stdSetCookies) {
+            headOut += `Set-Cookie: ${sc}\r\n`
+          }
           if (!hasContentLength) {
             headOut += `Content-Length: ${resBody.length}\r\n`
           }

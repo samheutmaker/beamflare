@@ -616,6 +616,16 @@ export const start = (
       }
     }
 
+    const kvNamespaces = new Map<string, ReturnType<typeof createKVNamespaceBinding>>()
+    const getOrCreateKvBinding = (namespaceId: string) => {
+      let kv = kvNamespaces.get(namespaceId)
+      if (!kv) {
+        kv = createKVNamespaceBinding({ namespaceId, quepaxa: quepaxaCtx })
+        kvNamespaces.set(namespaceId, kv)
+      }
+      return kv
+    }
+
     const materializeExtraBinding = (spec: ExtraBindingSpec, scriptName: string): unknown => {
       switch (spec.type) {
         case "ratelimit":
@@ -633,10 +643,7 @@ export const start = (
         case "version_metadata":
           return { id: instanceNonce, tag: "", timestamp: new Date().toISOString() }
         case "kv_namespace":
-          return createKVNamespaceBinding({
-            namespaceId: spec.namespaceId ?? spec.name,
-            quepaxa: quepaxaCtx
-          })
+          return getOrCreateKvBinding(spec.namespaceId ?? spec.name)
         case "r2_bucket":
           return createR2BucketBinding({
             bucketName: spec.bucketName ?? spec.name,
@@ -1069,6 +1076,25 @@ export const start = (
             )
           )
         }
+      },
+      onKvBulkPut: async (namespaceId, entries) => {
+        const kv = getOrCreateKvBinding(namespaceId)
+        for (const item of entries) {
+          const val = item.base64 ? Buffer.from(item.value, "base64").toString("utf8") : item.value
+          await kv.put(item.key, val, {
+            ...(item.expiration !== undefined ? { expiration: item.expiration } : {}),
+            ...(item.expiration_ttl !== undefined ? { expirationTtl: item.expiration_ttl } : {}),
+            ...(item.metadata !== undefined ? { metadata: item.metadata } : {})
+          })
+        }
+      },
+      onKvGet: async (namespaceId, key) => {
+        const kv = getOrCreateKvBinding(namespaceId)
+        return await kv.get(key)
+      },
+      onKvDelete: async (namespaceId, key) => {
+        const kv = getOrCreateKvBinding(namespaceId)
+        await kv.delete(key)
       },
       listSecrets: (scriptName) => Object.keys(scriptSecrets.get(scriptName) ?? {}),
       listVersions: listScriptVersions,

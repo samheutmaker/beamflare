@@ -601,8 +601,68 @@ function passStaticSelfRefToThis(src, fileName) {
   return applyEdits(src, edits)
 }
 
+/**
+ * Preserves `fn.toString()` source code for functions whose identifier has `.toString()`
+ * invoked in the bundle (e.g. `seroval` / TanStack Start serializing deferred-promise
+ * & stream helpers into `<script>` tags, since `sunbeam` returns `"function () { [native code] }"`).
+ */
+function passPreserveFunctionToString(src, fileName) {
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const toStringTargets = new Set()
+  function findCalls(n) {
+    if (
+      ts.isCallExpression(n) &&
+      n.arguments.length === 0 &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      n.expression.name.text === "toString" &&
+      ts.isIdentifier(n.expression.expression)
+    ) {
+      toStringTargets.add(n.expression.expression.text)
+    }
+    ts.forEachChild(n, findCalls)
+  }
+  findCalls(sf)
+  if (toStringTargets.size === 0) return src
+
+  const edits = []
+  function visitDecls(n) {
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      toStringTargets.has(n.name.text) &&
+      n.initializer &&
+      (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))
+    ) {
+      const a = n.initializer.getStart(sf)
+      const b = n.initializer.getEnd()
+      const fnSrc = src.slice(a, b)
+      edits.push({
+        a,
+        b,
+        text: `Object.defineProperty((${fnSrc}), "toString", { configurable: true, value: () => ${JSON.stringify(fnSrc)} })`
+      })
+      return
+    }
+    if (ts.isFunctionDeclaration(n) && n.name && toStringTargets.has(n.name.text)) {
+      const a = n.getStart(sf)
+      const b = n.getEnd()
+      const fnSrc = src.slice(a, b)
+      edits.push({
+        a,
+        b,
+        text: `${fnSrc}\nObject.defineProperty(${n.name.text}, "toString", { configurable: true, value: () => ${JSON.stringify(fnSrc)} });`
+      })
+      return
+    }
+    ts.forEachChild(n, visitDecls)
+  }
+  visitDecls(sf)
+  return applyEdits(src, edits)
+}
+
 export function normalizeBundleSource(src, fileName = "index.js") {
-  let out = passSplitSuperComma(src, fileName)
+  let out = passPreserveFunctionToString(src, fileName)
+  out = passSplitSuperComma(out, fileName)
   out = passStaticSelfRefToThis(out, fileName)
   out = passNamedClassExpressions(out, fileName)
   out = passNamedFunctionExpressions(out, fileName)

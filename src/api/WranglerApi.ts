@@ -69,6 +69,19 @@ export interface WranglerDeployCallbacks {
   readonly onRouteDelete?: (id: string) => Promise<void>
   readonly listRoutes?: () => ReadonlyArray<RouteEntry>
   readonly onSchedulesPut?: (scriptName: string, crons: ReadonlyArray<string>) => Promise<void>
+  readonly onKvBulkPut?: (
+    namespaceId: string,
+    entries: ReadonlyArray<{
+      readonly key: string
+      readonly value: string
+      readonly base64?: boolean
+      readonly expiration?: number
+      readonly expiration_ttl?: number
+      readonly metadata?: unknown
+    }>
+  ) => Promise<void>
+  readonly onKvGet?: (namespaceId: string, key: string) => Promise<string | null>
+  readonly onKvDelete?: (namespaceId: string, key: string) => Promise<void>
   readonly listVersions?: (scriptName: string) => ReadonlyArray<{
     readonly version: number
     readonly deploymentId: string
@@ -594,6 +607,33 @@ export const handleWranglerApiRequest = async (
   const kvNsMatch = normalized.match(/^\/accounts\/[^/]+\/storage\/kv\/namespaces\/([^/]+)$/)
   if (kvNsMatch && method === "GET") {
     return ok({ id: decodeURIComponent(kvNsMatch[1]), title: decodeURIComponent(kvNsMatch[1]) })
+  }
+  const kvBulkMatch = normalized.match(/^\/accounts\/[^/]+\/storage\/kv\/namespaces\/([^/]+)\/bulk$/)
+  if (kvBulkMatch && method === "PUT") {
+    const nsId = decodeURIComponent(kvBulkMatch[1])
+    const items = body && body.length > 0 ? JSON.parse(body.toString("utf8")) : []
+    if (Array.isArray(items) && callbacks.onKvBulkPut) {
+      await callbacks.onKvBulkPut(nsId, items)
+    }
+    return ok({ successful_key_count: Array.isArray(items) ? items.length : 0, unsuccessful_keys: [] })
+  }
+  const kvValMatch = normalized.match(/^\/accounts\/[^/]+\/storage\/kv\/namespaces\/([^/]+)\/values\/(.+)$/)
+  if (kvValMatch) {
+    const nsId = decodeURIComponent(kvValMatch[1])
+    const key = decodeURIComponent(kvValMatch[2])
+    if (method === "PUT" && callbacks.onKvBulkPut) {
+      await callbacks.onKvBulkPut(nsId, [{ key, value: body ? body.toString("utf8") : "" }])
+      return ok({})
+    }
+    if (method === "GET" && callbacks.onKvGet) {
+      const val = await callbacks.onKvGet(nsId, key)
+      if (val === null) return errResp(404, 10009, "key not found")
+      return new Response(val, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
+    }
+    if (method === "DELETE" && callbacks.onKvDelete) {
+      await callbacks.onKvDelete(nsId, key)
+      return ok({})
+    }
   }
 
   const m = normalized.match(/^\/accounts\/[^/]+\/workers\/(.*)$/)

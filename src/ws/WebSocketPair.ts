@@ -561,6 +561,139 @@ export const installCloudflareGlobals = (): void => {
     })
   }
 
+  // Serialize ReadableStream `pull()` callbacks onto the single event-loop turn (`setImmediate`)
+  // so React 19 Fizz/Flight `pull()` and `setImmediate` flushes never race across BEAM schedulers.
+  if (typeof ReadableStream === "function" && typeof setImmediate === "function") {
+    const NativeRS = ReadableStream as any
+    class EventLoopReadableStream extends NativeRS {
+      constructor(underlyingSource?: any, strategy?: any) {
+        if (
+          underlyingSource &&
+          typeof underlyingSource === "object" &&
+          typeof underlyingSource.pull === "function"
+        ) {
+          const origPull = underlyingSource.pull.bind(underlyingSource)
+          super(
+            {
+              ...underlyingSource,
+              pull(ctrl: any) {
+                return new Promise((resolve, reject) => {
+                  setImmediate(() => {
+                    try {
+                      Promise.resolve(origPull(ctrl)).then(resolve, reject)
+                    } catch (e) {
+                      reject(e)
+                    }
+                  })
+                })
+              }
+            },
+            strategy
+          )
+          return
+        }
+        super(underlyingSource, strategy)
+      }
+    }
+    ;(globalThis as any).ReadableStream = EventLoopReadableStream
+  }
+
+  // Spec-compliant TransformStream: strictly awaits async `transform()` and `flush()` in FIFO order
+  // (sunbeam's built-in TransformStream closes immediately without awaiting async transform/flush,
+  // which breaks Next.js's `createMetadataTransformStream` / `createBufferedTransformStream`!)
+  if (typeof ReadableStream === "function" && typeof WritableStream === "function") {
+    class SpecTransformStream {
+      readonly readable: ReadableStream<any>
+      readonly writable: WritableStream<any>
+      constructor(transformer: any = {}) {
+        let readableCtrl!: ReadableStreamDefaultController<any>
+        let chain: Promise<void> = Promise.resolve()
+        let closed = false
+
+        const ctrlProxy = {
+          enqueue(chunk: any) {
+            if (!closed) {
+              try {
+                readableCtrl.enqueue(chunk)
+              } catch {}
+            }
+          },
+          terminate() {
+            if (!closed) {
+              closed = true
+              try {
+                readableCtrl.close()
+              } catch {}
+            }
+          },
+          error(reason: any) {
+            if (!closed) {
+              closed = true
+              try {
+                readableCtrl.error(reason)
+              } catch {}
+            }
+          },
+          get desiredSize() {
+            return readableCtrl?.desiredSize ?? 1
+          }
+        }
+
+        let startPromise: Promise<void> = Promise.resolve()
+        this.readable = new ReadableStream({
+          start(c) {
+            readableCtrl = c
+            if (typeof transformer?.start === "function") {
+              startPromise = Promise.resolve(transformer.start(ctrlProxy)).then(() => {})
+            }
+          }
+        })
+
+        this.writable = new WritableStream({
+          write(chunk) {
+            chain = chain
+              .then(() => startPromise)
+              .then(async () => {
+                if (closed) return
+                if (typeof transformer?.transform === "function") {
+                  await transformer.transform(chunk, ctrlProxy)
+                } else {
+                  ctrlProxy.enqueue(chunk)
+                }
+              })
+            return chain
+          },
+          close() {
+            chain = chain
+              .then(() => startPromise)
+              .then(async () => {
+                if (closed) return
+                if (typeof transformer?.flush === "function") {
+                  await transformer.flush(ctrlProxy)
+                }
+                if (!closed) {
+                  closed = true
+                  try {
+                    readableCtrl.close()
+                  } catch {}
+                }
+              })
+            return chain
+          },
+          abort(reason) {
+            if (!closed) {
+              closed = true
+              try {
+                readableCtrl.error(reason)
+              } catch {}
+            }
+          }
+        })
+      }
+    }
+    ;(globalThis as any).TransformStream = SpecTransformStream
+  }
+
   // Spec-compliant ReadableStream.from() (used by @opennextjs/cloudflare CustomRequest on POST/PUT bodies)
   if (
     typeof ReadableStream === "function" &&

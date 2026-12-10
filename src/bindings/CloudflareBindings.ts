@@ -704,7 +704,19 @@ const createCacheInstance = () => {
       const cloned = response.clone()
       const buf = Buffer.from(await cloned.arrayBuffer())
       const headers: Array<[string, string]> = []
-      cloned.headers.forEach((v, hk) => headers.push([hk, v]))
+      cloned.headers.forEach((v, hk) => {
+        if (hk.toLowerCase() === "set-cookie") return
+        headers.push([hk, v])
+      })
+      const cachedSetCookies: ReadonlyArray<string> =
+        typeof (cloned.headers as any).getSetCookie === "function"
+          ? (cloned.headers as any).getSetCookie()
+          : cloned.headers.get("set-cookie")
+          ? [cloned.headers.get("set-cookie")!]
+          : []
+      for (const sc of cachedSetCookies) {
+        headers.push(["set-cookie", sc])
+      }
       const cc = cloned.headers.get("cache-control") || ""
       const maxAgeMatch = cc.match(/max-age=(\d+)/i)
       const expiresAt = maxAgeMatch ? Date.now() + Number(maxAgeMatch[1]) * 1000 : undefined

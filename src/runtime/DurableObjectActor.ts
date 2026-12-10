@@ -63,8 +63,18 @@ export const deserializeRequest = (s: SerializedRequest): Request => {
 export const serializeResponse = async (res: Response): Promise<SerializedResponse> => {
   const headers: Array<readonly [string, string]> = []
   res.headers.forEach((v, k) => {
+    if (k.toLowerCase() === "set-cookie") return
     headers.push([k, v])
   })
+  const setCookies: ReadonlyArray<string> =
+    typeof (res.headers as any).getSetCookie === "function"
+      ? (res.headers as any).getSetCookie()
+      : res.headers.get("set-cookie")
+      ? [res.headers.get("set-cookie")!]
+      : []
+  for (const sc of setCookies) {
+    headers.push(["set-cookie", sc])
+  }
   const ab = await res.arrayBuffer()
   return {
     status: res.status,
