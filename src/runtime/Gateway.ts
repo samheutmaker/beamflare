@@ -23,6 +23,9 @@ export interface GatewayOptions {
     readonly worker: WorkerHandler<any>
     readonly env: Record<string, unknown>
   } | undefined
+  readonly resolveRoute?: (hostHeader: string, pathname: string) => string | undefined
+  readonly listRoutes?: () => ReadonlyArray<unknown>
+  readonly dispatchTailConsumers?: (scriptName: string, trace: CloudflareTraceItem) => void
   readonly wranglerCallbacks?: WranglerDeployCallbacks
   readonly apiToken?: string
   readonly maxBodyBytes?: number
@@ -43,6 +46,8 @@ export interface GatewayHandle {
 interface ParsedHttpHead {
   readonly method: string
   readonly rawPath: string
+  readonly httpVersion: string
+  readonly keepAlive: boolean
   readonly headers: Record<string, string>
   readonly headerEntries: Array<readonly [string, string]>
   readonly contentLength: number
@@ -81,9 +86,17 @@ const parseHttpHead = (buf: Buffer): ParsedHttpHead | "invalid" | null => {
   }
   const contentLength = headers["content-length"] ? Math.max(0, parseInt(headers["content-length"], 10) || 0) : 0
   const isChunked = (headers["transfer-encoding"] || "").toLowerCase().includes("chunked")
+  const httpVersion = reqParts[2]
+  const connHdr = (headers["connection"] || "").toLowerCase()
+  const keepAlive =
+    httpVersion === "HTTP/1.1"
+      ? !connHdr.includes("close")
+      : connHdr.includes("keep-alive")
   return {
     method: method.toUpperCase(),
     rawPath,
+    httpVersion,
+    keepAlive,
     headers,
     headerEntries,
     contentLength,
@@ -172,6 +185,27 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
         return joined
       }
 
+      let activeAbort: AbortController | null = null
+      let activeStreamReader: ReadableStreamDefaultReader<any> | null = null
+
+      const abortInflight = () => {
+        if (activeAbort && !activeAbort.signal.aborted) {
+          try {
+            activeAbort.abort(new Error("Client disconnected"))
+          } catch {}
+        }
+        if (activeStreamReader) {
+          const r = activeStreamReader
+          activeStreamReader = null
+          try {
+            void r.cancel("Client disconnected").catch(() => {})
+          } catch {}
+        }
+      }
+
+      socket.on("close", abortInflight)
+      socket.on("error", abortInflight)
+
       try {
         socket.setTimeout(30_000, () => {
           if (!upgraded && !processing && !socket.destroyed) socket.destroy()
@@ -246,6 +280,13 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
 
           if (parsed.method === "GET" && urlPathname === "/__beamflare/status") {
             sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(options.getStatus()), "utf8"))
+            upgraded = true
+            return
+          }
+
+          if (parsed.method === "GET" && urlPathname === "/__beamflare/routes") {
+            const routes = options.listRoutes ? options.listRoutes() : []
+            sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify({ routes }), "utf8"))
             upgraded = true
             return
           }
@@ -436,13 +477,18 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
 
           options.onRequest()
 
-          // Resolve target Worker: `/__worker/:scriptName/...` or default active worker
+          // Resolve target Worker:
+          //  1. Explicit `/__worker/:scriptName/...`
+          //  2. Persisted Cloudflare `Host` + path RouteTable match
+          //  3. Default active worker
           let targetScript: string | undefined
           let effectivePath = parsed.rawPath
           const workerRouteMatch = parsed.rawPath.match(/^\/__worker\/([^/?]+)(\/.*)?$/)
           if (workerRouteMatch) {
             targetScript = decodeURIComponent(workerRouteMatch[1])
             effectivePath = workerRouteMatch[2] || "/"
+          } else if (options.resolveRoute) {
+            targetScript = options.resolveRoute(hostHeader, parsed.rawPath)
           }
           const active = options.getWorker(targetScript)
           if (!active) {
@@ -469,10 +515,18 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             reqHeaders.set("cf-connecting-ip", socket.remoteAddress || "127.0.0.1")
           }
 
+          // Wire `request.signal` (`enable_request_signal`) to fire immediately on client TCP disconnect
+          const abortController = new AbortController()
+          activeAbort = abortController
+          if (socket.destroyed) {
+            abortController.abort(new Error("Client disconnected"))
+          }
+
           const request = new Request(effectiveUrl, {
             method: parsed.method,
             headers: reqHeaders,
-            body: body && parsed.method !== "GET" && parsed.method !== "HEAD" ? new Uint8Array(body) : undefined
+            body: body && parsed.method !== "GET" && parsed.method !== "HEAD" ? new Uint8Array(body) : undefined,
+            signal: abortController.signal
           })
 
           const ctx: ExecutionContext = {
@@ -486,7 +540,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           const response = await active.worker.fetch(request, active.env, ctx)
           const durationMs = Math.max(0, Date.now() - reqStart)
 
-          if (options.eventBus) {
+          if (options.eventBus || options.dispatchTailConsumers) {
             const headerObj: Record<string, string> = {}
             for (const [k, v] of parsed.headerEntries) headerObj[k.toLowerCase()] = v
             const trace: CloudflareTraceItem = {
@@ -510,18 +564,23 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
                 response: { status: response.status || 200 }
               }
             }
-            options.eventBus.emit(
-              "http_request",
-              `${parsed.method} ${effectivePath} -> ${response.status || 200} (${durationMs}ms)`,
-              {
-                method: parsed.method,
-                path: effectivePath,
-                status: response.status || 200,
-                durationMs,
-                scriptName: active.scriptName
-              },
-              trace
-            )
+            if (options.eventBus) {
+              options.eventBus.emit(
+                "http_request",
+                `${parsed.method} ${effectivePath} -> ${response.status || 200} (${durationMs}ms)`,
+                {
+                  method: parsed.method,
+                  path: effectivePath,
+                  status: response.status || 200,
+                  durationMs,
+                  scriptName: active.scriptName
+                },
+                trace
+              )
+            }
+            if (options.dispatchTailConsumers) {
+              options.dispatchTailConsumers(active.scriptName, trace)
+            }
           }
 
           // Case 1: Cross-node WebSocket proxy (owner Durable Object lives on a remote BEAM node)
@@ -575,26 +634,102 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             return
           }
 
-          // Case 3: Standard HTTP Response (single atomic write+FIN to avoid TCP RST races)
+          // Case 3: Streaming HTTP / SSE Response (`ReadableStream` -> Transfer-Encoding: chunked)
+          const streamBody =
+            (response as any).__beamflareStream ??
+            (response.body && typeof (response.body as any).getReader === "function" ? response.body : null)
+          if (streamBody) {
+            const status = response.status || 200
+            const statusText = response.statusText || STATUS_TEXTS[status] || "OK"
+            let headOut = `HTTP/1.1 ${status} ${statusText}\r\n`
+            response.headers.forEach((v, k) => {
+              const lower = k.toLowerCase()
+              if (lower === "transfer-encoding" || lower === "content-length" || lower === "connection") return
+              headOut += `${k}: ${v}\r\n`
+            })
+            headOut += `Transfer-Encoding: chunked\r\n`
+            headOut += parsed.keepAlive
+              ? `Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n`
+              : `Connection: close\r\n\r\n`
+            if (!socket.destroyed) {
+              socket.write(Buffer.from(headOut, "utf8"))
+            }
+
+            const reader = streamBody.getReader()
+            activeStreamReader = reader
+            try {
+              while (!socket.destroyed) {
+                const { done, value } = await reader.read()
+                if (done) break
+                if (socket.destroyed) break
+                if (value !== undefined && value !== null) {
+                  const chunkBuf =
+                    typeof value === "string"
+                      ? Buffer.from(value, "utf8")
+                      : value instanceof Uint8Array
+                      ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+                      : Buffer.from(value)
+                  if (chunkBuf.length > 0) {
+                    const frame = Buffer.concat([
+                      Buffer.from(`${chunkBuf.length.toString(16)}\r\n`, "ascii"),
+                      chunkBuf,
+                      Buffer.from("\r\n", "ascii")
+                    ])
+                    socket.write(frame)
+                  }
+                }
+              }
+              if (!socket.destroyed) {
+                if (parsed.keepAlive) {
+                  socket.write(Buffer.from("0\r\n\r\n", "ascii"))
+                } else {
+                  socket.end(Buffer.from("0\r\n\r\n", "ascii"))
+                  upgraded = true
+                }
+              }
+            } finally {
+              activeStreamReader = null
+              activeAbort = null
+              try {
+                reader.releaseLock?.()
+              } catch {}
+            }
+            return
+          }
+
+          // Case 4: Standard HTTP Response (HTTP/1.1 Keep-Alive when requested, single atomic write)
           const resBody = Buffer.from(await response.arrayBuffer())
+          activeAbort = null
           const status = response.status || 200
           const statusText = response.statusText || STATUS_TEXTS[status] || "OK"
           let headOut = `HTTP/1.1 ${status} ${statusText}\r\n`
           let hasContentLength = false
           response.headers.forEach((v, k) => {
             const lower = k.toLowerCase()
-            if (lower === "transfer-encoding" || lower === "connection") return
+            if (lower === "transfer-encoding" || lower === "connection" || lower === "keep-alive") return
             if (lower === "content-length") hasContentLength = true
             headOut += `${k}: ${v}\r\n`
           })
           if (!hasContentLength) {
             headOut += `Content-Length: ${resBody.length}\r\n`
           }
-          headOut += `Connection: close\r\n\r\n`
+          if (parsed.keepAlive) {
+            headOut += `Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n`
+          } else {
+            headOut += `Connection: close\r\n\r\n`
+          }
           const headBuf = Buffer.from(headOut, "utf8")
-          socket.end(resBody.length > 0 ? Buffer.concat([headBuf, resBody]) : headBuf)
-          upgraded = true
+          const payloadBuf = resBody.length > 0 ? Buffer.concat([headBuf, resBody]) : headBuf
+          if (!socket.destroyed) {
+            if (parsed.keepAlive) {
+              socket.write(payloadBuf)
+            } else {
+              socket.end(payloadBuf)
+              upgraded = true
+            }
+          }
         } catch (err: any) {
+          activeAbort = null
           const msg = Buffer.from(err?.stack || err?.message || String(err), "utf8")
           if (!socket.destroyed) {
             socket.write(
@@ -608,6 +743,9 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           upgraded = true
         } finally {
           processing = false
+          if (!upgraded && !socket.destroyed && totalBytes > 0) {
+            void tryHandle()
+          }
         }
       }
 
@@ -618,8 +756,6 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
         totalBytes += copy.length
         void tryHandle()
       })
-
-      socket.on("error", () => {})
     })
 
     server.on("error", reject)

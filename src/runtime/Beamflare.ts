@@ -34,7 +34,9 @@ import {
   QuePaxaRecorderDef,
   type QuePaxaStats
 } from "../consensus/QuePaxa"
-import { BeamflareEventBus } from "../observability/EventBus"
+import { BeamflareEventBus, type CloudflareTraceItem } from "../observability/EventBus"
+import { RouteTable, type RouteEntry } from "../routing/RouteTable"
+import { CronScheduler, type ScriptScheduleEntry } from "./CronScheduler"
 import { QuePaxaStateMachine } from "../storage/ReplicatedStorage"
 import type {
   BeamflareConfig,
@@ -271,8 +273,8 @@ export const start = (
           await Effect.runPromise(DynamicSupervisor.startChild(objectSup, spec))
         } catch (err: any) {
           // Cross-process cold-start race (local Gateway vs remote NodeRouter): if already started, reuse!
-          const msg = err?.message || String(err)
-          if (!msg.includes("already_started")) {
+          const msg = (err?.message || String(err)).toLowerCase()
+          if (!msg.includes("already_started") && !msg.includes("already started")) {
             throw err
           }
           const already = await Effect.runPromise(GenServer.whereis(actorName))
@@ -386,6 +388,103 @@ export const start = (
 
     const persistentDeploysDir = dataDir !== ":memory:" ? path.join(dataDir, "deploys") : null
     const persistentSecretsFile = dataDir !== ":memory:" ? path.join(dataDir, "secrets.json") : null
+    const persistentRoutesFile = dataDir !== ":memory:" ? path.join(dataDir, "routes.json") : null
+    const persistentSchedulesFile = dataDir !== ":memory:" ? path.join(dataDir, "schedules.json") : null
+
+    const routeTable = new RouteTable()
+
+    const persistRoutesToDisk = (): void => {
+      if (!persistentRoutesFile) return
+      try {
+        fs.mkdirSync(path.dirname(persistentRoutesFile), { recursive: true })
+        const tmp = `${persistentRoutesFile}.tmp.${Date.now()}`
+        fs.writeFileSync(tmp, JSON.stringify(routeTable.list(), null, 2), "utf8")
+        fs.renameSync(tmp, persistentRoutesFile)
+      } catch (err) {
+        console.error("[beamflare] failed to persist routes:", err)
+      }
+    }
+
+    const applyRouteLocal = (route: RouteEntry): void => {
+      routeTable.upsert(route)
+      persistRoutesToDisk()
+    }
+
+    const deleteRouteLocal = (id: string): void => {
+      routeTable.delete(id)
+      persistRoutesToDisk()
+    }
+
+    const cronScheduler = new CronScheduler({
+      selfNode,
+      getLiveNodes: getLiveClusterNodes,
+      ownerFor,
+      onFire: async (scriptName, cron, scheduledTime) => {
+        const rec = deployedScripts.get(scriptName)
+        if (!rec?.scheduledHandler) return
+        const targetEnv = scriptEnvs.get(scriptName) ?? env
+        const ctx: ExecutionContext = {
+          waitUntil(p: Promise<unknown>) {
+            p.catch((err) => console.error(`[beamflare] cron waitUntil error (${scriptName}):`, err))
+          },
+          passThroughOnException() {}
+        }
+        eventBus.emit("cron_fired", `cron '${cron}' fired on '${scriptName}'`, {
+          scriptName,
+          cron,
+          scheduledTime
+        })
+        await rec.scheduledHandler({ scheduledTime, cron, noRetry() {} }, targetEnv, ctx)
+      }
+    })
+
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        cronScheduler.start()
+        return cronScheduler
+      }),
+      (sched) => Effect.sync(() => sched.stop())
+    )
+
+    const persistSchedulesToDisk = (): void => {
+      if (!persistentSchedulesFile) return
+      try {
+        fs.mkdirSync(path.dirname(persistentSchedulesFile), { recursive: true })
+        const tmp = `${persistentSchedulesFile}.tmp.${Date.now()}`
+        fs.writeFileSync(tmp, JSON.stringify(cronScheduler.list(), null, 2), "utf8")
+        fs.renameSync(tmp, persistentSchedulesFile)
+      } catch (err) {
+        console.error("[beamflare] failed to persist schedules:", err)
+      }
+    }
+
+    const applySchedulesLocal = (scriptName: string, crons: ReadonlyArray<string>): void => {
+      cronScheduler.setScriptSchedules(scriptName, crons)
+      persistSchedulesToDisk()
+    }
+
+    const dispatchTailConsumers = (producerScriptName: string, trace: CloudflareTraceItem): void => {
+      const producer = deployedScripts.get(producerScriptName)
+      if (!producer || !producer.tailConsumers || producer.tailConsumers.length === 0) return
+      for (const consumerName of producer.tailConsumers) {
+        const consumer = deployedScripts.get(consumerName)
+        if (!consumer?.tailHandler) continue
+        const consumerEnv = scriptEnvs.get(consumerName) ?? env
+        const tailCtx: ExecutionContext = {
+          waitUntil(p: Promise<unknown>) {
+            p.catch((err) => console.error(`[beamflare] tail waitUntil error (${consumerName}):`, err))
+          },
+          passThroughOnException() {}
+        }
+        eventBus.emit("tail_dispatched", `tail '${producerScriptName}' -> '${consumerName}'`, {
+          producer: producerScriptName,
+          consumer: consumerName
+        })
+        void Promise.resolve()
+          .then(() => consumer.tailHandler!([trace], consumerEnv, tailCtx))
+          .catch((err) => console.error(`[beamflare] tail consumer '${consumerName}' error:`, err))
+      }
+    }
 
     const persistSecretsToDisk = (): void => {
       if (!persistentSecretsFile) return
@@ -434,6 +533,7 @@ export const start = (
       beamFiles: record.beamFiles,
       doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
       extraBindings: record.extraBindings,
+      tailConsumers: record.tailConsumers,
       vars: record.vars
     })
 
@@ -463,6 +563,7 @@ export const start = (
           beamFileNames: payload.beamFiles.map((f) => f.name),
           doBindingSpecs: payload.doBindingSpecs,
           extraBindings: payload.extraBindings ?? [],
+          tailConsumers: payload.tailConsumers ?? [],
           vars: payload.vars,
           deployedAt
         }
@@ -635,6 +736,30 @@ export const start = (
                 })
               }
             }
+      const scheduledHandler =
+        typeof rawDefault?.scheduled === "function"
+          ? async (controller: any, reqEnv: any, ctx: any) => {
+              const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+              ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+              try {
+                return await rawDefault.scheduled(controller, reqEnv, ctx)
+              } finally {
+                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+              }
+            }
+          : undefined
+      const tailHandler =
+        typeof rawDefault?.tail === "function"
+          ? async (events: ReadonlyArray<any>, reqEnv: any, ctx: any) => {
+              const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+              ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+              try {
+                return await rawDefault.tail(events, reqEnv, ctx)
+              } finally {
+                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+              }
+            }
+          : undefined
       await activateDeployedRecord({
         scriptName: payload.scriptName,
         version: payload.version,
@@ -642,6 +767,9 @@ export const start = (
         deploymentId: payload.deploymentId,
         mainModule: payload.mainModule,
         worker: wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel),
+        scheduledHandler,
+        tailHandler,
+        tailConsumers: payload.tailConsumers ?? [],
         durableObjects,
         extraBindings: (payload.extraBindings ?? []) as ReadonlyArray<ExtraBindingSpec>,
         vars: payload.vars,
@@ -668,7 +796,30 @@ export const start = (
         scripts: [...deployedScripts.values()]
           .sort((a, b) => a.deployedAt - b.deployedAt)
           .map(toDeployPayload),
-        secrets
+        secrets,
+        routes: routeTable.list(),
+        schedules: cronScheduler.list()
+      }
+    }
+
+    // Restore persisted routes & schedules from DATA_DIR on startup!
+    if (persistentRoutesFile && fs.existsSync(persistentRoutesFile)) {
+      try {
+        const savedRoutes = JSON.parse(fs.readFileSync(persistentRoutesFile, "utf8")) as ReadonlyArray<RouteEntry>
+        if (Array.isArray(savedRoutes)) routeTable.loadAll(savedRoutes)
+      } catch (err) {
+        console.error("[beamflare] failed to restore persisted routes:", err)
+      }
+    }
+
+    if (persistentSchedulesFile && fs.existsSync(persistentSchedulesFile)) {
+      try {
+        const savedScheds = JSON.parse(
+          fs.readFileSync(persistentSchedulesFile, "utf8")
+        ) as ReadonlyArray<ScriptScheduleEntry>
+        if (Array.isArray(savedScheds)) cronScheduler.loadAll(savedScheds)
+      } catch (err) {
+        console.error("[beamflare] failed to restore persisted schedules:", err)
       }
     }
 
@@ -724,6 +875,7 @@ export const start = (
             beamFiles,
             doBindingSpecs: manifest.doBindingSpecs ?? [],
             extraBindings: manifest.extraBindings ?? [],
+            tailConsumers: manifest.tailConsumers ?? [],
             vars: manifest.vars ?? {}
           }
           yield* Effect.tryPromise({
@@ -812,6 +964,58 @@ export const start = (
           )
         }
       },
+      onRouteUpsert: async (route) => {
+        applyRouteLocal(route)
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "SyncRoute", route } as NodeRouterCall,
+                  { timeout: "5 seconds" }
+                )
+              )
+            )
+          )
+        }
+      },
+      onRouteDelete: async (id) => {
+        deleteRouteLocal(id)
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "DeleteRoute", id } as NodeRouterCall,
+                  { timeout: "5 seconds" }
+                )
+              )
+            )
+          )
+        }
+      },
+      listRoutes: () => routeTable.list(),
+      onSchedulesPut: async (scriptName, crons) => {
+        applySchedulesLocal(scriptName, crons)
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "SyncSchedules", scriptName, crons } as NodeRouterCall,
+                  { timeout: "5 seconds" }
+                )
+              )
+            )
+          )
+        }
+      },
       listSecrets: (scriptName) => Object.keys(scriptSecrets.get(scriptName) ?? {}),
       getDeployed: (scriptName) => deployedScripts.get(scriptName),
       listDeployed: () => [...deployedScripts.values()],
@@ -839,8 +1043,11 @@ export const start = (
           name: s.scriptName,
           version: s.version,
           etag: s.etag,
-          durableObjects: s.durableObjects.map((d) => `${d.name}:${d.className}`)
+          durableObjects: s.durableObjects.map((d) => `${d.name}:${d.className}`),
+          tailConsumers: s.tailConsumers
         })),
+        routes: routeTable.list(),
+        schedules: cronScheduler.list(),
         activeObjects: localActors.raw.size,
         objects,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
@@ -900,6 +1107,9 @@ export const start = (
         handleRemoteDeploy,
         handleSyncSecret: applySecretLocal,
         handleDeleteSecret: deleteSecretLocal,
+        handleSyncRoute: applyRouteLocal,
+        handleDeleteRoute: deleteRouteLocal,
+        handleSyncSchedules: applySchedulesLocal,
         getDeployCatalog,
         getNodeInfo: () => ({
           node: selfNode,
@@ -944,6 +1154,12 @@ export const start = (
                 await loadDeployPayloadLocal(scriptPayload, Date.now(), true)
               }
             }
+            for (const r of catalog.routes ?? []) {
+              applyRouteLocal(r)
+            }
+            for (const sch of catalog.schedules ?? []) {
+              applySchedulesLocal(sch.scriptName, sch.crons)
+            }
           } catch {
             // Peer NodeRouter may still be starting; retry on next tick
           }
@@ -984,6 +1200,9 @@ export const start = (
               }
               return activeWorker
             },
+            resolveRoute: (hostHeader, pathname) => routeTable.match(hostHeader, pathname)?.scriptName,
+            listRoutes: () => routeTable.list(),
+            dispatchTailConsumers,
             wranglerCallbacks,
             apiToken: config.apiToken ?? process.env.BEAMFLARE_API_TOKEN,
             maxBodyBytes: config.maxBodyBytes,

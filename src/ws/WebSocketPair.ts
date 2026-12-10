@@ -409,6 +409,27 @@ export const installCloudflareGlobals = (): void => {
 
   const NativeResponse = globalThis.Response
   if (typeof NativeResponse === "function") {
+    const drainReadableStream = async (stream: ReadableStream<any>): Promise<Uint8Array> => {
+      const reader = stream.getReader()
+      const parts: Array<Buffer> = []
+      let total = 0
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value !== undefined && value !== null) {
+          const chunk =
+            typeof value === "string"
+              ? Buffer.from(value, "utf8")
+              : value instanceof Uint8Array
+              ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+              : Buffer.from(value)
+          parts.push(chunk)
+          total += chunk.length
+        }
+      }
+      return new Uint8Array(Buffer.concat(parts, total))
+    }
+
     const WrappedResponse = function(this: any, body?: any, init?: any) {
       if (init && init.status === 101 && init.webSocket) {
         const res = new NativeResponse(null, { status: 200, headers: init.headers })
@@ -423,6 +444,51 @@ export const installCloudflareGlobals = (): void => {
           enumerable: true,
           configurable: true
         })
+        return res
+      }
+      // Preserve real ReadableStream bodies (tsbeam's native Response coerces objects via String())
+      if (body && typeof body === "object" && typeof body.getReader === "function") {
+        const res = new NativeResponse(null, init)
+        let currentStream: ReadableStream<any> = body
+        Object.defineProperty(res, "body", {
+          get() {
+            return currentStream
+          },
+          enumerable: true,
+          configurable: true
+        })
+        Object.defineProperty(res, "__beamflareStream", {
+          get() {
+            return currentStream
+          },
+          enumerable: false,
+          configurable: true
+        })
+        ;(res as any).arrayBuffer = async () => {
+          const u8 = await drainReadableStream(currentStream)
+          return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
+        }
+        ;(res as any).text = async () => {
+          const u8 = await drainReadableStream(currentStream)
+          return new TextDecoder().decode(u8)
+        }
+        ;(res as any).json = async () => JSON.parse(await (res as any).text())
+        ;(res as any).clone = () => {
+          if (typeof currentStream.tee === "function") {
+            const [s1, s2] = currentStream.tee()
+            currentStream = s1
+            return new WrappedResponse(s2, {
+              status: res.status,
+              statusText: res.statusText,
+              headers: res.headers
+            })
+          }
+          return new WrappedResponse(currentStream, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers
+          })
+        }
         return res
       }
       return new NativeResponse(body, init)

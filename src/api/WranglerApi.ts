@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { HotReload as RawHotReload } from "tsbeam"
+import type { RouteEntry } from "../routing/RouteTable"
 import type { DurableObjectBindingConfig, WorkerHandler } from "../types"
 
 export interface MultipartPart {
@@ -39,6 +40,13 @@ export interface DeployedScriptRecord {
   readonly deploymentId: string
   readonly mainModule: string
   readonly worker: WorkerHandler<any>
+  readonly scheduledHandler?: (
+    controller: { readonly scheduledTime: number; readonly cron: string; noRetry(): void },
+    env: any,
+    ctx: any
+  ) => Promise<void> | void
+  readonly tailHandler?: (events: ReadonlyArray<any>, env: any, ctx: any) => Promise<void> | void
+  readonly tailConsumers: ReadonlyArray<string>
   readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
   readonly extraBindings: ReadonlyArray<ExtraBindingSpec>
   readonly vars: Record<string, unknown>
@@ -53,6 +61,10 @@ export interface WranglerDeployCallbacks {
   readonly onSecretPut?: (scriptName: string, name: string, value: string) => Promise<void>
   readonly onSecretDelete?: (scriptName: string, name: string) => Promise<void>
   readonly listSecrets?: (scriptName: string) => ReadonlyArray<string>
+  readonly onRouteUpsert?: (route: RouteEntry) => Promise<void>
+  readonly onRouteDelete?: (id: string) => Promise<void>
+  readonly listRoutes?: () => ReadonlyArray<RouteEntry>
+  readonly onSchedulesPut?: (scriptName: string, crons: ReadonlyArray<string>) => Promise<void>
   readonly getDeployed: (scriptName: string) => DeployedScriptRecord | undefined
   readonly listDeployed: () => ReadonlyArray<DeployedScriptRecord>
   readonly getTailWsUrl: (tailId: string, scriptName: string) => string
@@ -427,6 +439,38 @@ const compileAndLoadUploadedWorker = async (options: {
     }
   }
 
+  const tailConsumers: Array<string> = Array.isArray(options.metadata.tail_consumers)
+    ? options.metadata.tail_consumers
+        .map((tc: any) => (typeof tc === "string" ? tc : tc?.service))
+        .filter((s: unknown): s is string => typeof s === "string" && s.length > 0)
+    : []
+
+  const scheduledHandler =
+    typeof rawDefault.scheduled === "function"
+      ? async (controller: any, env: any, ctx: any) => {
+          const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+          ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+          try {
+            return await rawDefault.scheduled(controller, env, ctx)
+          } finally {
+            ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+          }
+        }
+      : undefined
+
+  const tailHandler =
+    typeof rawDefault.tail === "function"
+      ? async (events: ReadonlyArray<any>, env: any, ctx: any) => {
+          const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+          ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+          try {
+            return await rawDefault.tail(events, env, ctx)
+          } finally {
+            ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+          }
+        }
+      : undefined
+
   return {
     scriptName: options.scriptName,
     version: options.version,
@@ -434,6 +478,9 @@ const compileAndLoadUploadedWorker = async (options: {
     deploymentId: crypto.randomUUID(),
     mainModule: mainModuleName,
     worker,
+    scheduledHandler,
+    tailHandler,
+    tailConsumers,
     durableObjects,
     extraBindings,
     vars,
@@ -480,15 +527,38 @@ export const handleWranglerApiRequest = async (
       }
     ])
   }
-  if (/^\/zones\/[^/]+\/workers\/routes$/.test(normalized)) {
-    if (method === "GET") return ok([])
+  const zoneRoutesMatch = normalized.match(/^\/zones\/([^/]+)\/workers\/routes$/)
+  if (zoneRoutesMatch) {
+    const zoneId = decodeURIComponent(zoneRoutesMatch[1])
+    if (method === "GET") {
+      const routes = callbacks.listRoutes ? callbacks.listRoutes() : []
+      return ok(
+        routes
+          .filter((r) => r.kind === "route")
+          .map((r) => ({ id: r.id, pattern: r.pattern, script: r.scriptName }))
+      )
+    }
     if (method === "POST") {
       const parsed = body ? JSON.parse(body.toString("utf8")) : {}
-      return ok({ id: crypto.randomUUID(), pattern: parsed.pattern ?? "*", script: parsed.script ?? "" })
+      const entry: RouteEntry = {
+        id: crypto.randomUUID(),
+        pattern: String(parsed.pattern ?? "*"),
+        scriptName: String(parsed.script ?? ""),
+        kind: "route",
+        zoneId,
+        createdAt: Date.now()
+      }
+      if (entry.scriptName && callbacks.onRouteUpsert) {
+        await callbacks.onRouteUpsert(entry)
+      }
+      return ok({ id: entry.id, pattern: entry.pattern, script: entry.scriptName })
     }
   }
-  if (/^\/zones\/[^/]+\/workers\/routes\/[^/]+$/.test(normalized) && method === "DELETE") {
-    return ok({ id: normalized.split("/").pop() })
+  const zoneRouteDelMatch = normalized.match(/^\/zones\/[^/]+\/workers\/routes\/([^/]+)$/)
+  if (zoneRouteDelMatch && method === "DELETE") {
+    const id = decodeURIComponent(zoneRouteDelMatch[1])
+    if (callbacks.onRouteDelete) await callbacks.onRouteDelete(id)
+    return ok({ id })
   }
 
   // R2 bucket & KV namespace existence checks used by wrangler before uploading bindings
@@ -514,18 +584,60 @@ export const handleWranglerApiRequest = async (
 
   // Custom domains (`PUT|GET|DELETE /workers/domains/records`) & cron triggers (`PUT /scripts/:name/schedules`)
   if (sub === "domains/records" || sub.startsWith("domains/records/")) {
-    if (method === "GET") return ok([])
+    if (method === "GET") {
+      const routes = callbacks.listRoutes ? callbacks.listRoutes() : []
+      return ok(
+        routes
+          .filter((r) => r.kind === "custom_domain")
+          .map((r) => ({
+            id: r.id,
+            hostname: r.pattern.replace(/\/\*$/, ""),
+            service: r.scriptName,
+            environment: "production"
+          }))
+      )
+    }
+    if (method === "DELETE") {
+      const id = decodeURIComponent(sub.slice("domains/records/".length))
+      if (callbacks.onRouteDelete) await callbacks.onRouteDelete(id)
+      return ok({ id })
+    }
     const parsed = body ? JSON.parse(body.toString("utf8")) : {}
-    return ok({
+    const hostname = String(parsed.hostname ?? "beamflare.local")
+    const service = String(parsed.service ?? "")
+    const entry: RouteEntry = {
       id: crypto.randomUUID(),
-      hostname: parsed.hostname ?? "beamflare.local",
-      service: parsed.service ?? "",
+      pattern: `${hostname}/*`,
+      scriptName: service,
+      kind: "custom_domain",
+      zoneId: parsed.zone_id ? String(parsed.zone_id) : undefined,
+      createdAt: Date.now()
+    }
+    if (service && callbacks.onRouteUpsert) {
+      await callbacks.onRouteUpsert(entry)
+    }
+    return ok({
+      id: entry.id,
+      hostname,
+      service,
       environment: parsed.environment ?? "production"
     })
   }
-  if (/^scripts\/[^/]+\/schedules$/.test(sub)) {
-    const parsed = body ? JSON.parse(body.toString("utf8")) : []
-    return ok({ schedules: Array.isArray(parsed) ? parsed : [] })
+  const schedulesMatch = sub.match(/^scripts\/([^/]+)\/schedules$/)
+  if (schedulesMatch) {
+    const scriptName = decodeURIComponent(schedulesMatch[1])
+    if (method === "PUT") {
+      const parsed = body ? JSON.parse(body.toString("utf8")) : []
+      const items = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.schedules) ? parsed.schedules : []
+      const crons: Array<string> = items
+        .map((item: any) => (typeof item === "string" ? item : item?.cron))
+        .filter((c: unknown): c is string => typeof c === "string" && c.trim().length > 0)
+      if (callbacks.onSchedulesPut) {
+        await callbacks.onSchedulesPut(scriptName, crons)
+      }
+      return ok({ schedules: crons.map((cron) => ({ cron })) })
+    }
+    return ok({ schedules: [] })
   }
   if (/^scripts\/[^/]+\/settings$/.test(sub)) {
     return ok({ bindings: [], logpush: false, tail_consumers: [] })

@@ -1,5 +1,7 @@
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
+import type { RouteEntry } from "../routing/RouteTable"
+import type { ScriptScheduleEntry } from "../runtime/CronScheduler"
 import type { SerializedRequest, SerializedResponse } from "../types"
 
 export const NODE_ROUTER_NAME = "beamflare_node_router"
@@ -14,12 +16,15 @@ export interface RemoteDeployPayload {
   readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
   readonly doBindingSpecs: ReadonlyArray<{ readonly name: string; readonly className: string }>
   readonly extraBindings?: ReadonlyArray<any>
+  readonly tailConsumers?: ReadonlyArray<string>
   readonly vars: Record<string, unknown>
 }
 
 export interface DeployCatalogSnapshot {
   readonly scripts: ReadonlyArray<RemoteDeployPayload>
   readonly secrets: Record<string, Record<string, string>>
+  readonly routes: ReadonlyArray<RouteEntry>
+  readonly schedules: ReadonlyArray<ScriptScheduleEntry>
 }
 
 export type NodeRouterCall =
@@ -41,6 +46,9 @@ export type NodeRouterCall =
   | { readonly _tag: "DeployBundle"; readonly payload: RemoteDeployPayload }
   | { readonly _tag: "SyncSecret"; readonly scriptName: string; readonly name: string; readonly value: string }
   | { readonly _tag: "DeleteSecret"; readonly scriptName: string; readonly name: string }
+  | { readonly _tag: "SyncRoute"; readonly route: RouteEntry }
+  | { readonly _tag: "DeleteRoute"; readonly id: string }
+  | { readonly _tag: "SyncSchedules"; readonly scriptName: string; readonly crons: ReadonlyArray<string> }
   | { readonly _tag: "GetDeployCatalog" }
   | { readonly _tag: "GetInfo" }
   | { readonly _tag: "GetFullStatus" }
@@ -69,6 +77,9 @@ export interface NodeRouterHandlers {
   readonly handleRemoteDeploy?: (payload: RemoteDeployPayload) => Promise<void>
   readonly handleSyncSecret?: (scriptName: string, name: string, value: string) => void
   readonly handleDeleteSecret?: (scriptName: string, name: string) => void
+  readonly handleSyncRoute?: (route: RouteEntry) => void
+  readonly handleDeleteRoute?: (id: string) => void
+  readonly handleSyncSchedules?: (scriptName: string, crons: ReadonlyArray<string>) => void
   readonly getDeployCatalog?: () => DeployCatalogSnapshot
   readonly getNodeInfo: () => NodeInfo
   readonly getFullStatus?: () => Record<string, unknown>
@@ -129,10 +140,30 @@ export const NodeRouterDef = GenServer.define<
         }
         return Effect.succeed(GenServer.reply({ ok: true }, handlers))
 
+      case "SyncRoute":
+        if (handlers.handleSyncRoute) {
+          handlers.handleSyncRoute(msg.route)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "DeleteRoute":
+        if (handlers.handleDeleteRoute) {
+          handlers.handleDeleteRoute(msg.id)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "SyncSchedules":
+        if (handlers.handleSyncSchedules) {
+          handlers.handleSyncSchedules(msg.scriptName, msg.crons)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
       case "GetDeployCatalog":
         return Effect.succeed(
           GenServer.reply(
-            handlers.getDeployCatalog ? handlers.getDeployCatalog() : { scripts: [], secrets: {} },
+            handlers.getDeployCatalog
+              ? handlers.getDeployCatalog()
+              : { scripts: [], secrets: {}, routes: [], schedules: [] },
             handlers
           )
         )

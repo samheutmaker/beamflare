@@ -11,6 +11,8 @@ export type BeamflareEventKind =
   | "wrangler_deploy"
   | "alarm_fired"
   | "analytics_point"
+  | "cron_fired"
+  | "tail_dispatched"
 
 export interface BeamflareEvent {
   readonly id: string
