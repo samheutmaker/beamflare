@@ -1,9 +1,19 @@
+# 3-node distributed Beamflare cluster (QuePaxa consensus + ETS + per-node DETS + persistent deploys)
+#
+# Launch:  docker compose up --build
+# Status:  curl http://127.0.0.1:8781/__beamflare/cluster
+# UI:      open http://127.0.0.1:8781/__beamflare/dashboard
+# Deploy:  CLOUDFLARE_API_BASE_URL=http://127.0.0.1:8781/client/v4 \
+#          CLOUDFLARE_API_TOKEN=beamflare-local-token \
+#          npx wrangler deploy
+
 services:
   beamflare-1:
     build: .
     hostname: beamflare-1
     command: ["tsbeam", "run", "--name", "bf1@beamflare-1", "--cookie", "beamflare_prod_cookie", "src/server.ts"]
     environment:
+      TSBEAM_RUNTIME_DIR: "/opt/tsbeam-runtime"
       PORT: "8787"
       HOST: "0.0.0.0"
       ADVERTISE_HOST: "beamflare-1"
@@ -22,6 +32,7 @@ services:
     hostname: beamflare-2
     command: ["tsbeam", "run", "--name", "bf2@beamflare-2", "--cookie", "beamflare_prod_cookie", "src/server.ts"]
     environment:
+      TSBEAM_RUNTIME_DIR: "/opt/tsbeam-runtime"
       PORT: "8787"
       HOST: "0.0.0.0"
       ADVERTISE_HOST: "beamflare-2"
@@ -40,6 +51,7 @@ services:
     hostname: beamflare-3
     command: ["tsbeam", "run", "--name", "bf3@beamflare-3", "--cookie", "beamflare_prod_cookie", "src/server.ts"]
     environment:
+      TSBEAM_RUNTIME_DIR: "/opt/tsbeam-runtime"
       PORT: "8787"
       HOST: "0.0.0.0"
       ADVERTISE_HOST: "beamflare-3"

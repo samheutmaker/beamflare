@@ -1,0 +1,149 @@
+# Production 3-node Beamflare StatefulSet (QuePaxa consensus + ETS + per-pod DETS PVC)
+#
+# Each pod gets its own local PVC (/data) for:
+#   - quepaxa.dets (replicated Durable Objects & KV WAL)
+#   - deploys/     (compiled .beam Worker modules auto-restored on restart)
+#   - secrets.json (replicated Worker secrets auto-restored on restart)
+#   - r2/          (optional local fallback when BEAMFLARE_R2_ENDPOINT is unset)
+#
+# Deploy workers from CI/local using official unmodified `wrangler`:
+#   CLOUDFLARE_API_BASE_URL=https://beamflare-admin.internal/client/v4 \
+#   CLOUDFLARE_API_TOKEN=$BEAMFLARE_API_TOKEN \
+#   wrangler deploy --env development
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: beamflare-headless
+  labels:
+    app: beamflare
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: beamflare
+  ports:
+    - name: http
+      port: 8787
+      targetPort: 8787
+    - name: epmd
+      port: 4369
+      targetPort: 4369
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: beamflare
+  labels:
+    app: beamflare
+spec:
+  type: ClusterIP
+  selector:
+    app: beamflare
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8787
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: beamflare
+  labels:
+    app: beamflare
+spec:
+  serviceName: beamflare-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: beamflare
+  template:
+    metadata:
+      labels:
+        app: beamflare
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: beamflare
+          image: ghcr.io/samheutmaker/beamflare:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec tsbeam run \
+                --name "bf@${POD_NAME}.beamflare-headless.${POD_NAMESPACE}.svc.cluster.local" \
+                --cookie "${ERLANG_COOKIE}" \
+                src/server.ts
+          ports:
+            - name: http
+              containerPort: 8787
+            - name: epmd
+              containerPort: 4369
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PORT
+              value: "8787"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: ADVERTISE_HOST
+              value: "$(POD_NAME).beamflare-headless.$(POD_NAMESPACE).svc.cluster.local"
+            - name: DATA_DIR
+              value: "/data"
+            - name: STORAGE_ENGINE
+              value: "quepaxa"
+            - name: CLUSTER_STRATEGY
+              value: "epmd"
+            - name: CLUSTER_HOSTS
+              value: "bf@beamflare-0.beamflare-headless.$(POD_NAMESPACE).svc.cluster.local,bf@beamflare-1.beamflare-headless.$(POD_NAMESPACE).svc.cluster.local,bf@beamflare-2.beamflare-headless.$(POD_NAMESPACE).svc.cluster.local"
+            - name: ERLANG_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: beamflare-secrets
+                  key: erlang-cookie
+            - name: BEAMFLARE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: beamflare-secrets
+                  key: api-token
+            # Optional S3 / SeaweedFS endpoint for R2 bindings:
+            # - name: BEAMFLARE_R2_ENDPOINT
+            #   value: "http://seaweedfs-s3.storage.svc.cluster.local:8333"
+          readinessProbe:
+            httpGet:
+              path: /__beamflare/status
+              port: 8787
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /__beamflare/status
+              port: 8787
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi

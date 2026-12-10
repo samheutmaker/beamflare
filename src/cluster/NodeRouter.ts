@@ -17,6 +17,11 @@ export interface RemoteDeployPayload {
   readonly vars: Record<string, unknown>
 }
 
+export interface DeployCatalogSnapshot {
+  readonly scripts: ReadonlyArray<RemoteDeployPayload>
+  readonly secrets: Record<string, Record<string, string>>
+}
+
 export type NodeRouterCall =
   | {
     readonly _tag: "Fetch"
@@ -34,6 +39,9 @@ export type NodeRouterCall =
     readonly args: ReadonlyArray<unknown>
   }
   | { readonly _tag: "DeployBundle"; readonly payload: RemoteDeployPayload }
+  | { readonly _tag: "SyncSecret"; readonly scriptName: string; readonly name: string; readonly value: string }
+  | { readonly _tag: "DeleteSecret"; readonly scriptName: string; readonly name: string }
+  | { readonly _tag: "GetDeployCatalog" }
   | { readonly _tag: "GetInfo" }
   | { readonly _tag: "GetFullStatus" }
 
@@ -59,6 +67,9 @@ export interface NodeRouterHandlers {
     args: ReadonlyArray<unknown>
   ) => Promise<unknown>
   readonly handleRemoteDeploy?: (payload: RemoteDeployPayload) => Promise<void>
+  readonly handleSyncSecret?: (scriptName: string, name: string, value: string) => void
+  readonly handleDeleteSecret?: (scriptName: string, name: string) => void
+  readonly getDeployCatalog?: () => DeployCatalogSnapshot
   readonly getNodeInfo: () => NodeInfo
   readonly getFullStatus?: () => Record<string, unknown>
 }
@@ -105,6 +116,26 @@ export const NodeRouterDef = GenServer.define<
           },
           catch: (e) => (e instanceof Error ? e : new Error(String(e)))
         }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
+
+      case "SyncSecret":
+        if (handlers.handleSyncSecret) {
+          handlers.handleSyncSecret(msg.scriptName, msg.name, msg.value)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "DeleteSecret":
+        if (handlers.handleDeleteSecret) {
+          handlers.handleDeleteSecret(msg.scriptName, msg.name)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "GetDeployCatalog":
+        return Effect.succeed(
+          GenServer.reply(
+            handlers.getDeployCatalog ? handlers.getDeployCatalog() : { scripts: [], secrets: {} },
+            handlers
+          )
+        )
 
       case "Rpc":
         return Effect.tryPromise({

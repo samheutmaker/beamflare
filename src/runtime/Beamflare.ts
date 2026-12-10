@@ -21,6 +21,7 @@ import {
 import {
   NODE_ROUTER_NAME,
   NodeRouterDef,
+  type DeployCatalogSnapshot,
   type NodeInfo,
   type NodeRouterCall,
   type RemoteDeployPayload
@@ -383,12 +384,105 @@ export const start = (
     const scriptSecrets = new Map<string, Record<string, string>>()
     const scriptEnvs = new Map<string, Record<string, unknown>>()
 
+    const persistentDeploysDir = dataDir !== ":memory:" ? path.join(dataDir, "deploys") : null
+    const persistentSecretsFile = dataDir !== ":memory:" ? path.join(dataDir, "secrets.json") : null
+
+    const persistSecretsToDisk = (): void => {
+      if (!persistentSecretsFile) return
+      try {
+        fs.mkdirSync(path.dirname(persistentSecretsFile), { recursive: true })
+        const obj: Record<string, Record<string, string>> = {}
+        for (const [sName, bag] of scriptSecrets.entries()) {
+          obj[sName] = { ...bag }
+        }
+        const tmp = `${persistentSecretsFile}.tmp.${Date.now()}`
+        fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: "utf8", mode: 0o600 })
+        fs.renameSync(tmp, persistentSecretsFile)
+      } catch (err) {
+        console.error("[beamflare] failed to persist secrets:", err)
+      }
+    }
+
+    const applySecretLocal = (scriptName: string, name: string, value: string): void => {
+      let bag = scriptSecrets.get(scriptName)
+      if (!bag) {
+        bag = {}
+        scriptSecrets.set(scriptName, bag)
+      }
+      bag[name] = value
+      env[name] = value
+      const existingEnv = scriptEnvs.get(scriptName)
+      if (existingEnv) existingEnv[name] = value
+      persistSecretsToDisk()
+    }
+
+    const deleteSecretLocal = (scriptName: string, name: string): void => {
+      const bag = scriptSecrets.get(scriptName)
+      if (bag) delete bag[name]
+      const existingEnv = scriptEnvs.get(scriptName)
+      if (existingEnv) delete existingEnv[name]
+      persistSecretsToDisk()
+    }
+
+    const toDeployPayload = (record: DeployedScriptRecord): RemoteDeployPayload => ({
+      scriptName: record.scriptName,
+      version: record.version,
+      etag: record.etag,
+      deploymentId: record.deploymentId,
+      mainModule: record.mainModule,
+      entryModAtom: record.entryModAtom,
+      beamFiles: record.beamFiles,
+      doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
+      extraBindings: record.extraBindings,
+      vars: record.vars
+    })
+
+    const persistDeployToDisk = (payload: RemoteDeployPayload, deployedAt: number): void => {
+      if (!persistentDeploysDir) return
+      try {
+        const safeName = payload.scriptName.replace(/[^a-zA-Z0-9._-]/g, "_")
+        const dir = path.join(persistentDeploysDir, safeName)
+        const beamOut = path.join(dir, "beam")
+        fs.mkdirSync(beamOut, { recursive: true })
+        // Clean stale .beam files from previous versions of this script
+        for (const old of fs.readdirSync(beamOut)) {
+          if (old.endsWith(".beam")) {
+            try { fs.unlinkSync(path.join(beamOut, old)) } catch {}
+          }
+        }
+        for (const f of payload.beamFiles) {
+          fs.writeFileSync(path.join(beamOut, f.name), Buffer.from(f.bytesBase64, "base64"))
+        }
+        const manifest = {
+          scriptName: payload.scriptName,
+          version: payload.version,
+          etag: payload.etag,
+          deploymentId: payload.deploymentId,
+          mainModule: payload.mainModule,
+          entryModAtom: payload.entryModAtom,
+          beamFileNames: payload.beamFiles.map((f) => f.name),
+          doBindingSpecs: payload.doBindingSpecs,
+          extraBindings: payload.extraBindings ?? [],
+          vars: payload.vars,
+          deployedAt
+        }
+        const manifestPath = path.join(dir, "manifest.json")
+        const tmp = `${manifestPath}.tmp.${Date.now()}`
+        fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), "utf8")
+        fs.renameSync(tmp, manifestPath)
+      } catch (err) {
+        console.error(`[beamflare] failed to persist deploy '${payload.scriptName}':`, err)
+      }
+    }
+
     const materializeExtraBinding = (spec: ExtraBindingSpec): unknown => {
       switch (spec.type) {
         case "ratelimit":
           return createRateLimitBinding(spec.limit ?? 300, spec.period ?? 60)
         case "analytics_engine":
-          return createAnalyticsEngineBinding(spec.dataset ?? spec.name)
+          return createAnalyticsEngineBinding(spec.dataset ?? spec.name, (dataset, point) => {
+            eventBus.emit("analytics_point", `analytics[${dataset}]`, { dataset, ...point })
+          })
         case "service":
           return createServiceBinding(spec.service ?? spec.name, (svcName) => {
             const target = deployedScripts.get(svcName)
@@ -398,9 +492,15 @@ export const start = (
         case "version_metadata":
           return { id: instanceNonce, tag: "", timestamp: new Date().toISOString() }
         case "kv_namespace":
-          return createKVNamespaceBinding()
+          return createKVNamespaceBinding({
+            namespaceId: spec.namespaceId ?? spec.name,
+            quepaxa: quepaxaCtx
+          })
         case "r2_bucket":
-          return createR2BucketBinding()
+          return createR2BucketBinding({
+            bucketName: spec.bucketName ?? spec.name,
+            dataDir
+          })
         case "hyperdrive": {
           const urlStr =
             process.env[`HYPERDRIVE_${spec.name}_URL`] ||
@@ -474,11 +574,19 @@ export const start = (
       ;(globalThis as any).__beamflare_env = env
     }
 
-    const handleRemoteDeploy = async (payload: RemoteDeployPayload): Promise<void> => {
+    const loadDeployPayloadLocal = async (
+      payload: RemoteDeployPayload,
+      deployedAt: number,
+      persist: boolean
+    ): Promise<void> => {
+      const existing = deployedScripts.get(payload.scriptName)
+      if (existing && existing.etag === payload.etag && existing.version === payload.version) {
+        return
+      }
       const stageBeamDir = path.join(
         os.tmpdir(),
         "beamflare-deploys",
-        `peer_${payload.scriptName}_v${payload.version}_${Date.now()}`
+        `peer_${payload.scriptName.replace(/[^a-zA-Z0-9._-]/g, "_")}_v${payload.version}_${Date.now()}`
       )
       fs.mkdirSync(stageBeamDir, { recursive: true })
       for (const f of payload.beamFiles) {
@@ -504,11 +612,28 @@ export const start = (
         typeof rawDefault?.fetch === "function"
           ? rawDefault
           : {
-              fetch: async () =>
-                new Response(JSON.stringify({ ok: true, script: payload.scriptName }), {
+              fetch: async (request: Request, reqEnv: any, ctx: any) => {
+                const url = new URL(request.url)
+                if (url.pathname === "/__tail" && typeof rawDefault?.tail === "function") {
+                  const events = request.method === "POST" ? await request.json() : []
+                  await rawDefault.tail(events, reqEnv, ctx)
+                  return new Response(JSON.stringify({ ok: true, handler: "tail" }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" }
+                  })
+                }
+                if (url.pathname === "/__scheduled" && typeof rawDefault?.scheduled === "function") {
+                  await rawDefault.scheduled({ scheduledTime: Date.now(), cron: "" }, reqEnv, ctx)
+                  return new Response(JSON.stringify({ ok: true, handler: "scheduled" }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" }
+                  })
+                }
+                return new Response(JSON.stringify({ ok: true, script: payload.scriptName }), {
                   status: 200,
                   headers: { "content-type": "application/json" }
                 })
+              }
             }
       await activateDeployedRecord({
         scriptName: payload.scriptName,
@@ -523,13 +648,110 @@ export const start = (
         beamDir: stageBeamDir,
         beamFiles: payload.beamFiles,
         entryModAtom: payload.entryModAtom,
-        deployedAt: Date.now()
+        deployedAt
       })
+      if (persist) {
+        persistDeployToDisk(payload, deployedAt)
+      }
+    }
+
+    const handleRemoteDeploy = async (payload: RemoteDeployPayload): Promise<void> => {
+      await loadDeployPayloadLocal(payload, Date.now(), true)
+    }
+
+    const getDeployCatalog = (): DeployCatalogSnapshot => {
+      const secrets: Record<string, Record<string, string>> = {}
+      for (const [sName, bag] of scriptSecrets.entries()) {
+        secrets[sName] = { ...bag }
+      }
+      return {
+        scripts: [...deployedScripts.values()]
+          .sort((a, b) => a.deployedAt - b.deployedAt)
+          .map(toDeployPayload),
+        secrets
+      }
+    }
+
+    // Restore persisted secrets & deployed .beam bundles from DATA_DIR on startup!
+    if (persistentSecretsFile && fs.existsSync(persistentSecretsFile)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(persistentSecretsFile, "utf8")) as Record<
+          string,
+          Record<string, string>
+        >
+        for (const [sName, bag] of Object.entries(saved)) {
+          if (bag && typeof bag === "object") {
+            const copy = { ...bag }
+            scriptSecrets.set(sName, copy)
+            for (const [k, v] of Object.entries(copy)) env[k] = v
+          }
+        }
+      } catch (err) {
+        console.error("[beamflare] failed to restore persisted secrets:", err)
+      }
+    }
+
+    if (persistentDeploysDir && fs.existsSync(persistentDeploysDir)) {
+      const manifests: Array<{ readonly dir: string; readonly manifest: any }> = []
+      for (const entry of fs.readdirSync(persistentDeploysDir)) {
+        const mPath = path.join(persistentDeploysDir, entry, "manifest.json")
+        if (!fs.existsSync(mPath)) continue
+        try {
+          manifests.push({
+            dir: path.join(persistentDeploysDir, entry),
+            manifest: JSON.parse(fs.readFileSync(mPath, "utf8"))
+          })
+        } catch {}
+      }
+      manifests.sort((a, b) => (a.manifest.deployedAt ?? 0) - (b.manifest.deployedAt ?? 0))
+      for (const { dir, manifest } of manifests) {
+        try {
+          const beamOut = path.join(dir, "beam")
+          const beamNames: Array<string> = Array.isArray(manifest.beamFileNames)
+            ? manifest.beamFileNames
+            : fs.readdirSync(beamOut).filter((f) => f.endsWith(".beam"))
+          const beamFiles = beamNames.map((name) => ({
+            name,
+            bytesBase64: fs.readFileSync(path.join(beamOut, name)).toString("base64")
+          }))
+          const payload: RemoteDeployPayload = {
+            scriptName: manifest.scriptName,
+            version: manifest.version,
+            etag: manifest.etag,
+            deploymentId: manifest.deploymentId,
+            mainModule: manifest.mainModule,
+            entryModAtom: manifest.entryModAtom,
+            beamFiles,
+            doBindingSpecs: manifest.doBindingSpecs ?? [],
+            extraBindings: manifest.extraBindings ?? [],
+            vars: manifest.vars ?? {}
+          }
+          yield* Effect.tryPromise({
+            try: () => loadDeployPayloadLocal(payload, manifest.deployedAt ?? Date.now(), false),
+            catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() =>
+                console.log(
+                  `[beamflare] restored '${manifest.scriptName}' v${manifest.version} from ${dir} (${beamFiles.length} .beam modules)`
+                )
+              )
+            ),
+            Effect.catch((err) =>
+              Effect.sync(() => console.error(`[beamflare] failed restoring '${manifest.scriptName}':`, err))
+            )
+          )
+        } catch (err) {
+          console.error(`[beamflare] failed reading persisted deploy '${dir}':`, err)
+        }
+      }
     }
 
     const wranglerCallbacks: WranglerDeployCallbacks = {
       onDeployed: async (record) => {
         await activateDeployedRecord(record)
+        const payload = toDeployPayload(record)
+        persistDeployToDisk(payload, record.deployedAt)
         eventBus.emit(
           "wrangler_deploy",
           `deployed '${record.scriptName}' v${record.version} (${record.beamFiles.length} .beam modules)`,
@@ -543,18 +765,6 @@ export const start = (
         // Replicate compiled .beam bundle to all live peer nodes in the BEAM cluster!
         const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
         if (peers.length > 0) {
-          const payload: RemoteDeployPayload = {
-            scriptName: record.scriptName,
-            version: record.version,
-            etag: record.etag,
-            deploymentId: record.deploymentId,
-            mainModule: record.mainModule,
-            entryModAtom: record.entryModAtom,
-            beamFiles: record.beamFiles,
-            doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
-            extraBindings: record.extraBindings,
-            vars: record.vars
-          }
           await Promise.allSettled(
             peers.map((peer) =>
               Effect.runPromise(
@@ -569,21 +779,38 @@ export const start = (
         }
       },
       onSecretPut: async (scriptName, name, value) => {
-        let bag = scriptSecrets.get(scriptName)
-        if (!bag) {
-          bag = {}
-          scriptSecrets.set(scriptName, bag)
+        applySecretLocal(scriptName, name, value)
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "SyncSecret", scriptName, name, value } as NodeRouterCall,
+                  { timeout: "5 seconds" }
+                )
+              )
+            )
+          )
         }
-        bag[name] = value
-        env[name] = value
-        const existingEnv = scriptEnvs.get(scriptName)
-        if (existingEnv) existingEnv[name] = value
       },
       onSecretDelete: async (scriptName, name) => {
-        const bag = scriptSecrets.get(scriptName)
-        if (bag) delete bag[name]
-        const existingEnv = scriptEnvs.get(scriptName)
-        if (existingEnv) delete existingEnv[name]
+        deleteSecretLocal(scriptName, name)
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "DeleteSecret", scriptName, name } as NodeRouterCall,
+                  { timeout: "5 seconds" }
+                )
+              )
+            )
+          )
+        }
       },
       listSecrets: (scriptName) => Object.keys(scriptSecrets.get(scriptName) ?? {}),
       getDeployed: (scriptName) => deployedScripts.get(scriptName),
@@ -671,6 +898,9 @@ export const start = (
         handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
           rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
         handleRemoteDeploy,
+        handleSyncSecret: applySecretLocal,
+        handleDeleteSecret: deleteSecretLocal,
+        getDeployCatalog,
         getNodeInfo: () => ({
           node: selfNode,
           httpHost: advertiseHost,
@@ -681,6 +911,62 @@ export const start = (
       },
       { name: NODE_ROUTER_NAME }
     ).pipe(Effect.mapError((e) => new Error(e.message)))
+
+    // 3b. Joining-node auto-sync: whenever a new peer appears, pull any deployed scripts & secrets we don't have yet
+    const syncedPeers = new Set<string>()
+    let syncingCatalog = false
+    const syncCatalogFromPeers = async (): Promise<void> => {
+      if (syncingCatalog) return
+      const peers = getLiveClusterNodes().filter((n) => n !== selfNode && !syncedPeers.has(n))
+      if (peers.length === 0) return
+      syncingCatalog = true
+      try {
+        for (const peer of peers) {
+          try {
+            const catalog = await Effect.runPromise(
+              GenServer.call<DeployCatalogSnapshot, NodeRouterCall, Error>(
+                { name: NODE_ROUTER_NAME, node: peer },
+                { _tag: "GetDeployCatalog" },
+                { timeout: "10 seconds" }
+              )
+            )
+            syncedPeers.add(peer)
+            for (const [sName, bag] of Object.entries(catalog.secrets ?? {})) {
+              for (const [k, v] of Object.entries(bag)) {
+                if (scriptSecrets.get(sName)?.[k] !== v) {
+                  applySecretLocal(sName, k, v)
+                }
+              }
+            }
+            for (const scriptPayload of catalog.scripts ?? []) {
+              const local = deployedScripts.get(scriptPayload.scriptName)
+              if (!local || scriptPayload.version > local.version || scriptPayload.etag !== local.etag) {
+                await loadDeployPayloadLocal(scriptPayload, Date.now(), true)
+              }
+            }
+          } catch {
+            // Peer NodeRouter may still be starting; retry on next tick
+          }
+        }
+      } finally {
+        syncingCatalog = false
+      }
+    }
+
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        void syncCatalogFromPeers()
+        const timer = setInterval(() => {
+          const liveSet = new Set(getLiveClusterNodes())
+          for (const p of syncedPeers) {
+            if (!liveSet.has(p)) syncedPeers.delete(p)
+          }
+          void syncCatalogFromPeers()
+        }, 400)
+        return timer
+      }),
+      (timer) => Effect.sync(() => clearInterval(timer))
+    )
 
     // 4. Start HTTP/1.1 + RFC 6455 WebSocket Gateway (auto-closed on Scope exit)
     const gateway = yield* Effect.acquireRelease(

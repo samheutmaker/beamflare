@@ -10,6 +10,7 @@ export type BeamflareEventKind =
   | "remote_hop"
   | "wrangler_deploy"
   | "alarm_fired"
+  | "analytics_point"
 
 export interface BeamflareEvent {
   readonly id: string

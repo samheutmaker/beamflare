@@ -134,19 +134,20 @@ const tests: ReadonlyArray<readonly [string, Effect.Effect<void, any, never>]> =
 
   [
     "Upstream Cloudflare #2: cloudflare/workers-chat-demo (WebSockets + Hibernation + RateLimiter DO + HTML UI)",
-    Effect.scoped(
-      Effect.gen(function*() {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "beamflare-chat-"))
-        try {
-          const bf = yield* start({
-            port: 0,
-            dataDir: tmpDir,
-            worker: chatWorker,
-            durableObjects: [
-              { name: "rooms", className: "ChatRoom", constructor: ChatRoom },
-              { name: "limiters", className: "RateLimiter", constructor: RateLimiter }
-            ]
-          })
+    Effect.gen(function*() {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "beamflare-chat-"))
+      try {
+        yield* Effect.scoped(
+          Effect.gen(function*() {
+            const bf = yield* start({
+              port: 0,
+              dataDir: tmpDir,
+              worker: chatWorker,
+              durableObjects: [
+                { name: "rooms", className: "ChatRoom", constructor: ChatRoom },
+                { name: "limiters", className: "RateLimiter", constructor: RateLimiter }
+              ]
+            })
 
           // 1. Serves Cloudflare's chat.html at GET /
           const htmlRes = yield* Effect.promise(() => fetch(`${bf.url}/`))
@@ -189,14 +190,15 @@ const tests: ReadonlyArray<readonly [string, Effect.Effect<void, any, never>]> =
           const backlogMsg = yield* Effect.promise(() => carolGotBacklogP)
           assert.equal(backlogMsg.message, "hello from beamflare!")
 
-          alice.close()
-          bob.close()
-          carol.close()
-        } finally {
-          fs.rmSync(tmpDir, { recursive: true, force: true })
-        }
-      })
-    )
+            alice.close()
+            bob.close()
+            carol.close()
+          })
+        )
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+      }
+    })
   ],
 
   [
