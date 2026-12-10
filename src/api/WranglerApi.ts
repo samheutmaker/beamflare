@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { HotReload as RawHotReload } from "tsbeam"
+import type { AssetsStore, AssetsSyncPayload } from "../bindings/AssetsStore"
 import type { RouteEntry } from "../routing/RouteTable"
 import type { DurableObjectBindingConfig, WorkerHandler } from "../types"
 
@@ -23,6 +24,7 @@ export interface ExtraBindingSpec {
     | "kv_namespace"
     | "r2_bucket"
     | "hyperdrive"
+    | "assets"
   readonly name: string
   readonly limit?: number
   readonly period?: number
@@ -49,6 +51,7 @@ export interface DeployedScriptRecord {
   readonly tailConsumers: ReadonlyArray<string>
   readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
   readonly extraBindings: ReadonlyArray<ExtraBindingSpec>
+  readonly assets?: AssetsSyncPayload
   readonly vars: Record<string, unknown>
   readonly beamDir: string
   readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
@@ -58,6 +61,7 @@ export interface DeployedScriptRecord {
 
 export interface WranglerDeployCallbacks {
   readonly onDeployed: (record: DeployedScriptRecord) => Promise<void>
+  readonly assetsStore?: AssetsStore
   readonly onSecretPut?: (scriptName: string, name: string, value: string) => Promise<void>
   readonly onSecretDelete?: (scriptName: string, name: string) => Promise<void>
   readonly listSecrets?: (scriptName: string) => ReadonlyArray<string>
@@ -441,6 +445,11 @@ const compileAndLoadUploadedWorker = async (options: {
         name: b.name,
         hyperdriveId: String(b.id ?? b.name)
       })
+    } else if (b.type === "assets" && b.name) {
+      extraBindings.push({
+        type: "assets",
+        name: b.name
+      })
     } else if (b.type === "secret_text" && b.name && typeof b.text === "string") {
       vars[b.name] = b.text
     }
@@ -519,7 +528,9 @@ export const handleWranglerApiRequest = async (
   pathname: string,
   contentType: string,
   body: Buffer | null,
-  callbacks: WranglerDeployCallbacks
+  callbacks: WranglerDeployCallbacks,
+  rawQuery = "",
+  authorizationHeader = ""
 ): Promise<Response | null> => {
   // Match `/client/v4/...` endpoints used by official `wrangler deploy` (routes, custom domains, zones, workers)
   const normalized = pathname.startsWith("/client/v4") ? pathname.slice("/client/v4".length) : pathname
@@ -588,6 +599,38 @@ export const handleWranglerApiRequest = async (
   const m = normalized.match(/^\/accounts\/[^/]+\/workers\/(.*)$/)
   if (!m) return null
   const sub = m[1]
+
+  // Workers Static Assets Upload Session (TanStack Start / `@cloudflare/vite-plugin` / `@opennextjs/cloudflare`!)
+  // Step 1: POST /accounts/:id/workers/scripts/:name/assets-upload-session
+  const assetsSessionMatch = sub.match(/^scripts\/([^/]+)\/assets-upload-session$/)
+  if (method === "POST" && assetsSessionMatch) {
+    const scriptName = decodeURIComponent(assetsSessionMatch[1])
+    if (!callbacks.assetsStore) {
+      return errResp(501, 10001, "Static assets store not configured")
+    }
+    const parsed = body ? JSON.parse(body.toString("utf8")) : {}
+    const manifest = parsed?.manifest && typeof parsed.manifest === "object" ? parsed.manifest : {}
+    const session = callbacks.assetsStore.createUploadSession(scriptName, manifest)
+    return ok(session)
+  }
+
+  // Step 2: POST /accounts/:id/workers/assets/upload?base64=true
+  if (method === "POST" && sub === "assets/upload") {
+    if (!callbacks.assetsStore) {
+      return errResp(501, 10001, "Static assets store not configured")
+    }
+    if (!body || body.length === 0) {
+      return errResp(400, 10001, "Empty assets upload payload")
+    }
+    const uploadJwt = authorizationHeader.replace(/^Bearer\s+/i, "").trim()
+    const isBase64 = rawQuery.includes("base64=true")
+    const parts = parseMultipartFormData(body, contentType)
+    const items = parts
+      .filter((p) => p.name && p.name.length > 0)
+      .map((p) => ({ hash: p.name, data: p.data }))
+    const res = callbacks.assetsStore.receiveUploadBucket(uploadJwt, items, isBase64)
+    return ok(res)
+  }
 
   // Custom domains (`PUT|GET|DELETE /workers/domains/records`) & cron triggers (`PUT /scripts/:name/schedules`)
   if (sub === "domains/records" || sub.startsWith("domains/records/")) {
@@ -833,11 +876,20 @@ export const handleWranglerApiRequest = async (
         moduleParts: parts
       })
 
-      await callbacks.onDeployed(record)
+      let assetsSync: AssetsSyncPayload | undefined
+      if (metadata?.assets?.jwt && callbacks.assetsStore) {
+        assetsSync =
+          callbacks.assetsStore.finalizeForScript(scriptName, String(metadata.assets.jwt), metadata.assets.config) ??
+          undefined
+      }
+      const finalRecord: DeployedScriptRecord = assetsSync ? { ...record, assets: assetsSync } : record
+
+      await callbacks.onDeployed(finalRecord)
 
       const startupMs = Math.max(1, Date.now() - t0)
+      const assetCount = assetsSync ? Object.keys(assetsSync.manifest).length : 0
       console.log(
-        `[beamflare] wrangler deploy '${scriptName}' v${version} -> compiled ${record.beamFiles.length} .beam module(s) & hot-loaded in ${startupMs}ms (DOs: ${record.durableObjects.map((d) => `${d.name}:${d.className}`).join(", ") || "none"})`
+        `[beamflare] wrangler deploy '${scriptName}' v${version} -> compiled ${record.beamFiles.length} .beam module(s) & hot-loaded in ${startupMs}ms (DOs: ${record.durableObjects.map((d) => `${d.name}:${d.className}`).join(", ") || "none"}${assetCount > 0 ? `, assets: ${assetCount}` : ""})`
       )
 
       if (versionUploadMatch) {

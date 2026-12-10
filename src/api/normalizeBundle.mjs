@@ -187,6 +187,21 @@ function isIdentifierReference(id) {
   return true
 }
 
+function hasTopLevelAwait(node) {
+  let found = false
+  function walk(n) {
+    if (found) return
+    if (ts.isAwaitExpression(n)) {
+      found = true
+      return
+    }
+    if (ts.isFunctionLike(n)) return
+    ts.forEachChild(n, walk)
+  }
+  walk(node)
+  return found
+}
+
 function passSplitLargeModule(src, fileName) {
   const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
   // Only rewrite when the module is large enough to risk BEAM's 1024 Y-register limit
@@ -430,7 +445,12 @@ function passSplitLargeModule(src, fileName) {
             assigns.push(`__bf_s.${varName} = (${initText});`)
           }
         }
-        if (assigns.length > 0) bodySegments.push({ kind: "chunkable", code: assigns.join("\n") })
+        if (assigns.length > 0) {
+          bodySegments.push({
+            kind: hasTopLevelAwait(st) ? "toplevel" : "chunkable",
+            code: assigns.join("\n")
+          })
+        }
         continue
       }
       // Keep destructured/exported variable declarations at top-level module scope
@@ -441,8 +461,11 @@ function passSplitLargeModule(src, fileName) {
       bodySegments.push({ kind: "toplevel", code: sliceRewritten(stStart, stEnd) })
       continue
     }
-    // Any other statement (expression, if, try, etc.)
-    bodySegments.push({ kind: "chunkable", code: sliceRewritten(stStart, stEnd) })
+    // Any other statement (expression, if, try, etc.) — keep at top-level if it uses top-level await
+    bodySegments.push({
+      kind: hasTopLevelAwait(st) ? "toplevel" : "chunkable",
+      code: sliceRewritten(stStart, stEnd)
+    })
   }
 
   // Group hoisted functions and consecutive chunkable statements into small IIFE chunks (60 stmts each)
@@ -537,8 +560,50 @@ function passNamedFunctionExpressions(src, fileName) {
   return applyEdits(src, edits)
 }
 
+function passStaticSelfRefToThis(src, fileName) {
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const edits = []
+  function replaceInStatic(node, className) {
+    function walk(n) {
+      // Do not replace inside nested non-arrow functions/classes where `this` is rebound
+      if (
+        (ts.isFunctionLike(n) && !ts.isArrowFunction(n)) ||
+        ts.isClassLike(n)
+      ) {
+        return
+      }
+      if (ts.isIdentifier(n) && n.text === className && isIdentifierReference(n)) {
+        edits.push({ a: n.getStart(sf), b: n.getEnd(), text: "this" })
+        return
+      }
+      ts.forEachChild(n, walk)
+    }
+    walk(node)
+  }
+  function visit(n) {
+    if (ts.isClassLike(n) && n.name) {
+      const clsName = n.name.text
+      for (const member of n.members) {
+        if (
+          ts.isPropertyDeclaration(member) &&
+          member.initializer &&
+          member.modifiers?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)
+        ) {
+          replaceInStatic(member.initializer, clsName)
+        } else if (ts.isClassStaticBlockDeclaration(member)) {
+          replaceInStatic(member.body, clsName)
+        }
+      }
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return applyEdits(src, edits)
+}
+
 export function normalizeBundleSource(src, fileName = "index.js") {
   let out = passSplitSuperComma(src, fileName)
+  out = passStaticSelfRefToThis(out, fileName)
   out = passNamedClassExpressions(out, fileName)
   out = passNamedFunctionExpressions(out, fileName)
   out = passChunkLargeArrayLiterals(out, fileName)

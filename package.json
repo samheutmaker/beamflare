@@ -25,6 +25,7 @@
     "test:prod": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/production-e2e.mjs",
     "test:track-a": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/track-a-e2e.mjs",
     "test:track-b": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/track-b-e2e.mjs",
+    "test:frameworks": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/frameworks-e2e.mjs",
     "test:inference": "TSBEAM_RUNTIME_DIR=../tsbeam/runtime node test/inference-migration-e2e.mjs",
     "test:all": "npm run typecheck && npm test && npm run test:spec && npm run test:security && npm run test:cluster && npm run test:chaos && npm run test:wrangler && npm run test:obs && npm run test:prod && npm run test:track-a && npm run test:track-b && npm run test:load",
     "demo:getting-started": "node bin/beamflare.mjs dev --port 8787 --dir examples/getting-started",

@@ -329,19 +329,173 @@ export const installCloudflareGlobals = (): void => {
     }
   }
 
-  // ES2024 §23.2.3.32 get %TypedArray%.prototype[Symbol.toStringTag] (used by safe-stable-stringify / winston)
+  // Ensure all ES2024 well-known Symbols exist (e.g. Symbol.matchAll used by seroval/TanStack Start)
+  for (const symName of [
+    "asyncIterator",
+    "hasInstance",
+    "isConcatSpreadable",
+    "iterator",
+    "match",
+    "matchAll",
+    "replace",
+    "search",
+    "species",
+    "split",
+    "toPrimitive",
+    "toStringTag",
+    "unscopables",
+    "dispose",
+    "asyncDispose"
+  ]) {
+    if (typeof (Symbol as any)[symName] !== "symbol") {
+      try {
+        Object.defineProperty(Symbol, symName, {
+          value: Symbol(`Symbol.${symName}`),
+          writable: false,
+          enumerable: false,
+          configurable: false
+        })
+      } catch {}
+    }
+  }
+
+  // ES2024 prototype accessor descriptors (used by seroval / TanStack Start / Next.js)
+  const ensureProtoGetter = (proto: object | null | undefined, prop: string) => {
+    if (!proto) return
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop)
+      if (!desc || typeof desc.get !== "function") {
+        Object.defineProperty(proto, prop, {
+          configurable: true,
+          enumerable: false,
+          get() {
+            return (this as any)[prop]
+          }
+        })
+      }
+    } catch {}
+  }
+  for (const p of ["source", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"]) {
+    ensureProtoGetter(RegExp.prototype, p)
+  }
+  ensureProtoGetter(ArrayBuffer.prototype, "byteLength")
+  if (typeof SharedArrayBuffer === "function") {
+    ensureProtoGetter(SharedArrayBuffer.prototype, "byteLength")
+  }
+  for (const p of ["buffer", "byteOffset", "byteLength"]) {
+    ensureProtoGetter(DataView.prototype, p)
+  }
+  ensureProtoGetter(Map.prototype, "size")
+  ensureProtoGetter(Set.prototype, "size")
+
+  // ES2024 %TypedArray%.prototype[Symbol.toStringTag] + search/iteration methods
+  // (used by React 19 RSC Flight `Uint8Array.prototype.indexOf`, Next.js, safe-stable-stringify)
   try {
     const taProto = Object.getPrototypeOf(Object.getPrototypeOf(new Int8Array(0)))
-    if (taProto && !Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag)) {
-      Object.defineProperty(taProto, Symbol.toStringTag, {
-        configurable: true,
-        enumerable: false,
-        get() {
-          if (ArrayBuffer.isView(this) && !(this instanceof DataView)) {
-            return (this as any).constructor?.name ?? "TypedArray"
+    if (taProto) {
+      if (!Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag)) {
+        Object.defineProperty(taProto, Symbol.toStringTag, {
+          configurable: true,
+          enumerable: false,
+          get() {
+            if (ArrayBuffer.isView(this) && !(this instanceof DataView)) {
+              return (this as any).constructor?.name ?? "TypedArray"
+            }
+            return undefined
           }
-          return undefined
+        })
+      }
+      const defTa = (name: string, fn: Function) => {
+        if (typeof (taProto as any)[name] !== "function") {
+          Object.defineProperty(taProto, name, { configurable: true, writable: true, value: fn })
         }
+      }
+      defTa("indexOf", function(this: any, search: number, fromIndex = 0) {
+        const len = this.length >>> 0
+        if (len === 0) return -1
+        let k = fromIndex < 0 ? Math.max(len + fromIndex, 0) : fromIndex
+        for (; k < len; k++) if (this[k] === search) return k
+        return -1
+      })
+      defTa("lastIndexOf", function(this: any, search: number, fromIndex?: number) {
+        const len = this.length >>> 0
+        if (len === 0) return -1
+        let k = fromIndex === undefined ? len - 1 : fromIndex < 0 ? len + fromIndex : Math.min(fromIndex, len - 1)
+        for (; k >= 0; k--) if (this[k] === search) return k
+        return -1
+      })
+      defTa("includes", function(this: any, search: number, fromIndex = 0) {
+        const len = this.length >>> 0
+        let k = fromIndex < 0 ? Math.max(len + fromIndex, 0) : fromIndex
+        for (; k < len; k++) {
+          const v = this[k]
+          if (v === search || (Number.isNaN(v) && Number.isNaN(search))) return true
+        }
+        return false
+      })
+      defTa("find", function(this: any, pred: any, thisArg?: any) {
+        for (let i = 0; i < this.length; i++) if (pred.call(thisArg, this[i], i, this)) return this[i]
+        return undefined
+      })
+      defTa("findIndex", function(this: any, pred: any, thisArg?: any) {
+        for (let i = 0; i < this.length; i++) if (pred.call(thisArg, this[i], i, this)) return i
+        return -1
+      })
+      defTa("some", function(this: any, pred: any, thisArg?: any) {
+        for (let i = 0; i < this.length; i++) if (pred.call(thisArg, this[i], i, this)) return true
+        return false
+      })
+      defTa("every", function(this: any, pred: any, thisArg?: any) {
+        for (let i = 0; i < this.length; i++) if (!pred.call(thisArg, this[i], i, this)) return false
+        return true
+      })
+      defTa("filter", function(this: any, pred: any, thisArg?: any) {
+        const kept: Array<any> = []
+        for (let i = 0; i < this.length; i++) if (pred.call(thisArg, this[i], i, this)) kept.push(this[i])
+        return new this.constructor(kept)
+      })
+      defTa("reduce", function(this: any, fn: any, init?: any) {
+        let i = 0
+        let acc = init
+        if (arguments.length < 2) {
+          if (this.length === 0) throw new TypeError("Reduce of empty TypedArray with no initial value")
+          acc = this[i++]
+        }
+        for (; i < this.length; i++) acc = fn(acc, this[i], i, this)
+        return acc
+      })
+      defTa("reduceRight", function(this: any, fn: any, init?: any) {
+        let i = this.length - 1
+        let acc = init
+        if (arguments.length < 2) {
+          if (this.length === 0) throw new TypeError("Reduce of empty TypedArray with no initial value")
+          acc = this[i--]
+        }
+        for (; i >= 0; i--) acc = fn(acc, this[i], i, this)
+        return acc
+      })
+      defTa("reverse", function(this: any) {
+        for (let l = 0, r = this.length - 1; l < r; l++, r--) {
+          const t = this[l]
+          this[l] = this[r]
+          this[r] = t
+        }
+        return this
+      })
+      defTa("sort", function(this: any, cmp?: (a: any, b: any) => number) {
+        const arr = Array.from(this)
+        arr.sort(cmp ?? ((a: any, b: any) => (a < b ? -1 : a > b ? 1 : 0)))
+        for (let i = 0; i < arr.length; i++) this[i] = arr[i]
+        return this
+      })
+      defTa("copyWithin", function(this: any, target: number, start: number, end?: number) {
+        const len = this.length
+        const to = target < 0 ? Math.max(len + target, 0) : Math.min(target, len)
+        const from = start < 0 ? Math.max(len + start, 0) : Math.min(start, len)
+        const fin = end === undefined ? len : end < 0 ? Math.max(len + end, 0) : Math.min(end, len)
+        const slice = this.slice(from, fin)
+        for (let i = 0; i < slice.length && to + i < len; i++) this[to + i] = slice[i]
+        return this
       })
     }
   } catch {}
@@ -407,6 +561,117 @@ export const installCloudflareGlobals = (): void => {
     })
   }
 
+  // Spec-compliant ReadableStream.from() (used by @opennextjs/cloudflare CustomRequest on POST/PUT bodies)
+  if (
+    typeof ReadableStream === "function" &&
+    typeof (ReadableStream as any).from !== "function"
+  ) {
+    Object.defineProperty(ReadableStream, "from", {
+      configurable: true,
+      writable: true,
+      value(source: any) {
+        if (source && typeof source.getReader === "function") return source
+        return new ReadableStream({
+          async start(ctrl) {
+            try {
+              if (source && typeof source[Symbol.asyncIterator] === "function") {
+                for await (const chunk of source) {
+                  ctrl.enqueue(chunk)
+                }
+                ctrl.close()
+              } else if (source && typeof source[Symbol.iterator] === "function") {
+                for (const chunk of source) {
+                  ctrl.enqueue(chunk)
+                }
+                ctrl.close()
+              } else {
+                ctrl.close()
+              }
+            } catch (err) {
+              ctrl.error(err)
+            }
+          }
+        })
+      }
+    })
+  }
+
+  // Spec-compliant ReadableStream.prototype.tee() (used by Next.js App Router RSC & Request/Response.clone)
+  if (
+    typeof ReadableStream === "function" &&
+    typeof (ReadableStream.prototype as any).tee !== "function"
+  ) {
+    Object.defineProperty(ReadableStream.prototype, "tee", {
+      configurable: true,
+      writable: true,
+      value() {
+        const reader = this.getReader()
+        let reading = false
+        let closed = false
+        let canceled1 = false
+        let canceled2 = false
+        let ctrl1: ReadableStreamDefaultController<any>
+        let ctrl2: ReadableStreamDefaultController<any>
+
+        const pull = async () => {
+          if (reading || closed) return
+          reading = true
+          try {
+            const { done, value } = await reader.read()
+            reading = false
+            if (done) {
+              closed = true
+              if (!canceled1) {
+                try { ctrl1.close() } catch {}
+              }
+              if (!canceled2) {
+                try { ctrl2.close() } catch {}
+              }
+              return
+            }
+            if (!canceled1) {
+              try { ctrl1.enqueue(value) } catch {}
+            }
+            if (!canceled2) {
+              try { ctrl2.enqueue(value) } catch {}
+            }
+          } catch (err) {
+            reading = false
+            closed = true
+            if (!canceled1) {
+              try { ctrl1.error(err) } catch {}
+            }
+            if (!canceled2) {
+              try { ctrl2.error(err) } catch {}
+            }
+          }
+        }
+
+        const branch1 = new ReadableStream({
+          start(c) {
+            ctrl1 = c
+          },
+          pull,
+          cancel(reason) {
+            canceled1 = true
+            if (canceled2) return reader.cancel(reason)
+          }
+        })
+        const branch2 = new ReadableStream({
+          start(c) {
+            ctrl2 = c
+          },
+          pull,
+          cancel(reason) {
+            canceled2 = true
+            if (canceled1) return reader.cancel(reason)
+          }
+        })
+        return [branch1, branch2]
+      }
+    })
+  }
+
   const NativeResponse = globalThis.Response
   if (typeof NativeResponse === "function") {
     const drainReadableStream = async (stream: ReadableStream<any>): Promise<Uint8Array> => {
@@ -430,71 +695,216 @@ export const installCloudflareGlobals = (): void => {
       return new Uint8Array(Buffer.concat(parts, total))
     }
 
-    const WrappedResponse = function(this: any, body?: any, init?: any) {
-      if (init && init.status === 101 && init.webSocket) {
-        const res = new NativeResponse(null, { status: 200, headers: init.headers })
-        Object.defineProperty(res, "status", { value: 101, enumerable: true, configurable: true })
-        Object.defineProperty(res, "statusText", {
-          value: "Switching Protocols",
-          enumerable: true,
-          configurable: true
-        })
-        Object.defineProperty(res, "webSocket", {
-          value: init.webSocket,
-          enumerable: true,
-          configurable: true
-        })
-        return res
+    const bytesToReadableStream = (raw: any): ReadableStream<Uint8Array> | null => {
+      if (raw === null || raw === undefined) return null
+      if (typeof raw === "object" && typeof raw.getReader === "function") return raw
+      let u8: Uint8Array
+      if (typeof raw === "string") {
+        u8 = new TextEncoder().encode(raw)
+      } else if (raw instanceof Uint8Array) {
+        u8 = raw
+      } else if (raw instanceof ArrayBuffer) {
+        u8 = new Uint8Array(raw)
+      } else if (ArrayBuffer.isView(raw)) {
+        u8 = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+      } else {
+        u8 = new TextEncoder().encode(String(raw))
       }
-      // Preserve real ReadableStream bodies (tsbeam's native Response coerces objects via String())
-      if (body && typeof body === "object" && typeof body.getReader === "function") {
-        const res = new NativeResponse(null, init)
-        let currentStream: ReadableStream<any> = body
-        Object.defineProperty(res, "body", {
-          get() {
-            return currentStream
-          },
-          enumerable: true,
-          configurable: true
-        })
-        Object.defineProperty(res, "__beamflareStream", {
-          get() {
-            return currentStream
-          },
-          enumerable: false,
-          configurable: true
-        })
-        ;(res as any).arrayBuffer = async () => {
-          const u8 = await drainReadableStream(currentStream)
-          return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
+      return new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          if (u8.byteLength > 0) ctrl.enqueue(u8)
+          ctrl.close()
         }
-        ;(res as any).text = async () => {
-          const u8 = await drainReadableStream(currentStream)
-          return new TextDecoder().decode(u8)
+      })
+    }
+
+    class WrappedResponse extends NativeResponse {
+      constructor(body?: any, init?: any) {
+        if (init && init.status === 101 && init.webSocket) {
+          super(null, { status: 200, headers: init.headers })
+          Object.defineProperty(this, "status", { value: 101, enumerable: true, configurable: true })
+          Object.defineProperty(this, "statusText", {
+            value: "Switching Protocols",
+            enumerable: true,
+            configurable: true
+          })
+          Object.defineProperty(this, "webSocket", {
+            value: init.webSocket,
+            enumerable: true,
+            configurable: true
+          })
+          return
         }
-        ;(res as any).json = async () => JSON.parse(await (res as any).text())
-        ;(res as any).clone = () => {
-          if (typeof currentStream.tee === "function") {
-            const [s1, s2] = currentStream.tee()
-            currentStream = s1
-            return new WrappedResponse(s2, {
-              status: res.status,
-              statusText: res.statusText,
-              headers: res.headers
+        // Preserve real ReadableStream bodies (tsbeam's native Response coerces objects via String())
+        if (body && typeof body === "object" && typeof body.getReader === "function") {
+          super(null, init)
+          let currentStream: ReadableStream<any> = body
+          Object.defineProperty(this, "body", {
+            get() {
+              return currentStream
+            },
+            enumerable: true,
+            configurable: true
+          })
+          Object.defineProperty(this, "__beamflareStream", {
+            get() {
+              return currentStream
+            },
+            enumerable: false,
+            configurable: true
+          })
+          ;(this as any).arrayBuffer = async () => {
+            const u8 = await drainReadableStream(currentStream)
+            return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
+          }
+          ;(this as any).text = async () => {
+            const u8 = await drainReadableStream(currentStream)
+            return new TextDecoder().decode(u8)
+          }
+          ;(this as any).json = async () => JSON.parse(await (this as any).text())
+          ;(this as any).clone = () => {
+            if (typeof currentStream.tee === "function") {
+              const [s1, s2] = currentStream.tee()
+              currentStream = s1
+              return new WrappedResponse(s2, {
+                status: this.status,
+                statusText: this.statusText,
+                headers: this.headers
+              })
+            }
+            return new WrappedResponse(currentStream, {
+              status: this.status,
+              statusText: this.statusText,
+              headers: this.headers
             })
           }
-          return new WrappedResponse(currentStream, {
-            status: res.status,
-            statusText: res.statusText,
-            headers: res.headers
+          return
+        }
+        super(body, init)
+        // Ensure `response.body` is a spec-compliant ReadableStream (needed by Next.js `body.pipeTo(...)`)
+        if (body !== null && body !== undefined) {
+          let lazyStream: ReadableStream<Uint8Array> | null = null
+          const rawBody = body
+          Object.defineProperty(this, "body", {
+            get() {
+              if (!lazyStream) lazyStream = bytesToReadableStream(rawBody)
+              return lazyStream
+            },
+            enumerable: true,
+            configurable: true
           })
         }
-        return res
       }
-      return new NativeResponse(body, init)
-    } as any
-    WrappedResponse.prototype = NativeResponse.prototype
-    Object.setPrototypeOf(WrappedResponse, NativeResponse)
+    }
     ;(globalThis as any).Response = WrappedResponse
+
+    const NativeRequest = globalThis.Request
+    if (typeof NativeRequest === "function") {
+      const toReadableStreamBody = (initBody: any): ReadableStream<Uint8Array> | null => {
+        if (!initBody || typeof initBody !== "object") return null
+        if (typeof initBody.getReader === "function") return initBody
+        // OpenNext / Next.js IncomingMessage carries the buffered raw `body` property directly
+        if (
+          initBody.body instanceof Uint8Array ||
+          Buffer.isBuffer(initBody.body) ||
+          typeof initBody.body === "string"
+        ) {
+          return bytesToReadableStream(initBody.body)
+        }
+        // Node.js Readable / IncomingMessage (used by Next.js `fromNodeNextRequest` on POST/PUT!)
+        if (typeof initBody[Symbol.asyncIterator] === "function" || typeof initBody.on === "function") {
+          return new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              if (typeof initBody.on === "function") {
+                initBody.on("data", (chunk: any) => {
+                  const u8 =
+                    typeof chunk === "string"
+                      ? new TextEncoder().encode(chunk)
+                      : chunk instanceof Uint8Array
+                      ? chunk
+                      : new Uint8Array(chunk)
+                  if (u8.byteLength > 0) ctrl.enqueue(u8)
+                })
+                initBody.on("end", () => {
+                  try { ctrl.close() } catch {}
+                })
+                initBody.on("error", (err: unknown) => {
+                  try { ctrl.error(err) } catch {}
+                })
+              } else {
+                void (async () => {
+                  try {
+                    for await (const chunk of initBody) {
+                      const u8 =
+                        typeof chunk === "string"
+                          ? new TextEncoder().encode(chunk)
+                          : chunk instanceof Uint8Array
+                          ? chunk
+                          : new Uint8Array(chunk)
+                      if (u8.byteLength > 0) ctrl.enqueue(u8)
+                    }
+                    ctrl.close()
+                  } catch (err) {
+                    ctrl.error(err)
+                  }
+                })()
+              }
+            }
+          })
+        }
+        return null
+      }
+
+      class WrappedRequest extends NativeRequest {
+        constructor(input: any, init?: any) {
+          const initBody = init?.body
+          const asStream = toReadableStreamBody(initBody)
+          if (asStream) {
+            const { body: _b, ...restInit } = init
+            super(input, restInit)
+            let streamBody: ReadableStream<any> = asStream
+            Object.defineProperty(this, "body", {
+              get() {
+                return streamBody
+              },
+              enumerable: true,
+              configurable: true
+            })
+            ;(this as any).arrayBuffer = async () => {
+              const u8 = await drainReadableStream(streamBody)
+              return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
+            }
+            ;(this as any).text = async () => {
+              const u8 = await drainReadableStream(streamBody)
+              return new TextDecoder().decode(u8)
+            }
+            ;(this as any).json = async () => JSON.parse(await (this as any).text())
+            ;(this as any).clone = () => {
+              const [s1, s2] = streamBody.tee()
+              streamBody = s1
+              return new WrappedRequest(this.url, {
+                method: this.method,
+                headers: this.headers,
+                body: s2
+              })
+            }
+            return
+          }
+          super(input, init)
+          if (initBody !== null && initBody !== undefined) {
+            let lazyStream: ReadableStream<Uint8Array> | null = null
+            Object.defineProperty(this, "body", {
+              get() {
+                if (!lazyStream) lazyStream = bytesToReadableStream(initBody)
+                return lazyStream
+              },
+              enumerable: true,
+              configurable: true
+            })
+          }
+        }
+      }
+      ;(globalThis as any).Request = WrappedRequest
+    }
   }
 }

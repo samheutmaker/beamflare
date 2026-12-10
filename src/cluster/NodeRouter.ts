@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
+import type { AssetsSyncPayload } from "../bindings/AssetsStore"
 import type { RouteEntry } from "../routing/RouteTable"
 import type { ScriptScheduleEntry } from "../runtime/CronScheduler"
 import type { SerializedRequest, SerializedResponse } from "../types"
@@ -17,6 +18,7 @@ export interface RemoteDeployPayload {
   readonly doBindingSpecs: ReadonlyArray<{ readonly name: string; readonly className: string }>
   readonly extraBindings?: ReadonlyArray<any>
   readonly tailConsumers?: ReadonlyArray<string>
+  readonly assets?: AssetsSyncPayload
   readonly vars: Record<string, unknown>
 }
 
@@ -25,6 +27,7 @@ export interface DeployCatalogSnapshot {
   readonly secrets: Record<string, Record<string, string>>
   readonly routes: ReadonlyArray<RouteEntry>
   readonly schedules: ReadonlyArray<ScriptScheduleEntry>
+  readonly assets: ReadonlyArray<AssetsSyncPayload>
 }
 
 export type NodeRouterCall =
@@ -207,7 +210,7 @@ export const NodeRouterDef = GenServer.define<
           GenServer.reply(
             handlers.getDeployCatalog
               ? handlers.getDeployCatalog()
-              : { scripts: [], secrets: {}, routes: [], schedules: [] },
+              : { scripts: [], secrets: {}, routes: [], schedules: [], assets: [] },
             handlers
           )
         )

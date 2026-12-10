@@ -11,6 +11,7 @@ import {
   type ExtraBindingSpec,
   type WranglerDeployCallbacks
 } from "../api/WranglerApi"
+import { AssetsStore } from "../bindings/AssetsStore"
 import {
   createAnalyticsEngineBinding,
   createKVNamespaceBinding,
@@ -429,6 +430,7 @@ export const start = (
     const persistentSchedulesFile = dataDir !== ":memory:" ? path.join(dataDir, "schedules.json") : null
 
     const routeTable = new RouteTable()
+    const assetsStore = new AssetsStore(dataDir)
 
     const persistRoutesToDisk = (): void => {
       if (!persistentRoutesFile) return
@@ -571,6 +573,7 @@ export const start = (
       doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
       extraBindings: record.extraBindings,
       tailConsumers: record.tailConsumers,
+      assets: record.assets ?? assetsStore.getSyncPayload(record.scriptName),
       vars: record.vars
     })
 
@@ -613,7 +616,7 @@ export const start = (
       }
     }
 
-    const materializeExtraBinding = (spec: ExtraBindingSpec): unknown => {
+    const materializeExtraBinding = (spec: ExtraBindingSpec, scriptName: string): unknown => {
       switch (spec.type) {
         case "ratelimit":
           return createRateLimitBinding(spec.limit ?? 300, spec.period ?? 60)
@@ -639,6 +642,8 @@ export const start = (
             bucketName: spec.bucketName ?? spec.name,
             dataDir
           })
+        case "assets":
+          return assetsStore.createBinding(scriptName)
         case "hyperdrive": {
           const urlStr =
             process.env[`HYPERDRIVE_${spec.name}_URL`] ||
@@ -693,9 +698,15 @@ export const start = (
       }
 
       for (const extra of record.extraBindings ?? []) {
-        const val = materializeExtraBinding(extra)
+        const val = materializeExtraBinding(extra, record.scriptName)
         env[extra.name] = val
         targetEnv[extra.name] = val
+      }
+      // Always expose `ASSETS` binding if the script uploaded static assets without an explicit binding name
+      if (!targetEnv.ASSETS && assetsStore.getScriptBundle(record.scriptName)) {
+        const assetsBinding = assetsStore.createBinding(record.scriptName)
+        env.ASSETS = assetsBinding
+        targetEnv.ASSETS = assetsBinding
       }
 
       for (const [k, v] of Object.entries(record.vars)) {
@@ -718,6 +729,9 @@ export const start = (
       deployedAt: number,
       persist: boolean
     ): Promise<void> => {
+      if (payload.assets) {
+        assetsStore.applySyncPayload(payload.assets)
+      }
       const existing = deployedScripts.get(payload.scriptName)
       if (existing && existing.etag === payload.etag && existing.version === payload.version) {
         return
@@ -836,7 +850,8 @@ export const start = (
           .map(toDeployPayload),
         secrets,
         routes: routeTable.list(),
-        schedules: cronScheduler.list()
+        schedules: cronScheduler.list(),
+        assets: assetsStore.listAllSyncPayloads()
       }
     }
 
@@ -938,6 +953,7 @@ export const start = (
     }
 
     const wranglerCallbacks: WranglerDeployCallbacks = {
+      assetsStore,
       onDeployed: async (record) => {
         await activateDeployedRecord(record)
         const payload = toDeployPayload(record)
@@ -1338,6 +1354,9 @@ export const start = (
                 }
               }
             }
+            for (const assetPayload of catalog.assets ?? []) {
+              assetsStore.applySyncPayload(assetPayload)
+            }
             for (const scriptPayload of catalog.scripts ?? []) {
               const local = deployedScripts.get(scriptPayload.scriptName)
               if (!local || scriptPayload.version > local.version || scriptPayload.etag !== local.etag) {
@@ -1399,6 +1418,11 @@ export const start = (
             renderMetrics,
             onHttpCompleted: (scriptName, method, status, durationMs) => {
               promMetrics.recordHttp(scriptName, method, status, durationMs)
+            },
+            matchStaticAsset: (scriptName, request) => {
+              const pathname = new URL(request.url).pathname
+              if (assetsStore.shouldRunWorkerFirst(scriptName, pathname)) return null
+              return assetsStore.matchAsset(scriptName, request, { allowNotFoundFallback: false })
             },
             dispatchTailConsumers,
             wranglerCallbacks,

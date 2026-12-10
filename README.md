@@ -143,7 +143,9 @@ kubectl apply -f k8s/statefulset.yaml
 | **Host + Path Routing** (`routes` / `custom_domain`) | Cloudflare specificity ordering (exact host > wildcard host, longer prefix > shorter) | Persisted to `routes.json` + replicated over `disterl` |
 | **Cron Triggers** (`triggers.crons`) | Standard 5-field UTC cron expressions (plus `@every <N>ms\|s`) invoking `scheduled(controller, env, ctx)` | Leader-elected via Rendezvous Hashing (fires **once** cluster-wide; automatic failover) |
 | **Tail Consumers** (`tail_consumers`) | Automatic async dispatch of `CloudflareTraceItem[]` to consumer's `tail(events, env, ctx)` | Dispatched automatically after every producer request |
-| **Workers Globals & `cloudflare:workers`** | `DurableObject`, `WorkerEntrypoint`, `WorkflowEntrypoint`, `RpcTarget`, `env`, `waitUntil`, `self`, `caches`, `scheduler.wait`, `Intl`, `WebSocketPair` | Isolated per-script OpenTelemetry global registry (`Symbol.for("opentelemetry.js.api.1")`) |
+| **Workers Static Assets** (`assets` / `env.ASSETS`) | Full Wrangler Assets Upload API (`assets-upload-session` + `assets/upload`), `env.ASSETS.fetch()`, MIME types, `ETag`/`304`, immutable cache headers, `html_handling`, `not_found_handling`, `run_worker_first` | Persisted to `<DATA_DIR>/assets/` + replicated across all BEAM peers |
+| **TanStack Start & Next.js** | Full React 19 SSR/RSC, Streaming `<Suspense>`, TanStack Server Functions (`@cloudflare/vite-plugin`), Next.js 15 App Router + Route Handlers (`@opennextjs/cloudflare`) | Multi-chunk `.beam` modules + static assets served across all nodes |
+| **Workers Globals & `cloudflare:workers`** | `DurableObject`, `WorkerEntrypoint`, `WorkflowEntrypoint`, `RpcTarget`, `env`, `waitUntil`, `self`, `caches`, `scheduler.wait`, `Intl`, `WebSocketPair`, `ReadableStream.from`/`tee`, ES2024 Symbols & TypedArray methods | Isolated per-script OpenTelemetry global registry (`Symbol.for("opentelemetry.js.api.1")`) |
 
 ---
 
@@ -267,6 +269,7 @@ npm run test:all
 | `npm run test:prod` | Single-node secret replication, `SIGKILL` + disk auto-restore, joining 3rd pod auto-sync, QuePaxa KV, AWS SigV4 S3 R2 |
 | `npm run test:track-a` | Zero-buffering SSE streaming (3ms first chunk), `request.signal` abort, HTTP/1.1 Keep-Alive, `Host`/path RouteTable, leader-elected crons, `tail_consumers` fanout |
 | `npm run test:track-b` | Version history + ~12ms cluster-wide rollback, live DO KV/SQLite/Alarm inspector + manual alarm trigger, Prometheus `/metrics`, `beamflare dev` watch/hot-reload CLI |
+| `npm run test:frameworks` | Real TanStack Start (`@cloudflare/vite-plugin`) & Next.js 15 App Router (`@opennextjs/cloudflare`) deployed via official `wrangler deploy` across 2 BEAM nodes (SSR, Streaming Suspense RSC, ServerFn, GET/POST Route Handlers, Workers Static Assets) |
 | `npm run test:load` | 400 concurrent requests across 100 Durable Objects on a 3-node QuePaxa cluster (0 errors) |
 | `npm run test:inference` | Deploys & tests 8 unmodified production Cloudflare Workers (Hono, Zod, Drizzle/`pg`, OTel, MCP SDK, 16-shard SQLite DOs, up to 6.3MB/22,800-fn bundles) via official `wrangler deploy` |
 

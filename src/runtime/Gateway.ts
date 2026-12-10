@@ -31,6 +31,7 @@ export interface GatewayOptions {
   readonly triggerDoAlarm?: (binding: string, nameOrHex: string) => Promise<Record<string, unknown>>
   readonly renderMetrics?: () => string
   readonly onHttpCompleted?: (scriptName: string, method: string, status: number, durationMs: number) => void
+  readonly matchStaticAsset?: (scriptName: string, request: Request) => Response | null
   readonly dispatchTailConsumers?: (scriptName: string, trace: CloudflareTraceItem) => void
   readonly wranglerCallbacks?: WranglerDeployCallbacks
   readonly apiToken?: string
@@ -545,7 +546,11 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             if (options.apiToken) {
               const auth = parsed.headers["authorization"] || ""
               const expected = `Bearer ${options.apiToken}`
-              if (auth !== expected) {
+              const bearerVal = auth.replace(/^Bearer\s+/i, "").trim()
+              const isAssetsUploadJwt =
+                urlPathname.endsWith("/workers/assets/upload") &&
+                options.wranglerCallbacks.assetsStore?.isValidUploadJwt(bearerVal)
+              if (auth !== expected && !isAssetsUploadJwt) {
                 sendHttp(
                   socket,
                   401,
@@ -564,12 +569,16 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
                 return
               }
             }
+            const qIdx = parsed.rawPath.indexOf("?")
+            const rawQuery = qIdx >= 0 ? parsed.rawPath.slice(qIdx + 1) : ""
             const apiRes = await handleWranglerApiRequest(
               parsed.method,
               urlPathname,
               parsed.headers["content-type"] || "",
               body,
-              options.wranglerCallbacks
+              options.wranglerCallbacks,
+              rawQuery,
+              parsed.headers["authorization"] || ""
             )
             if (apiRes !== null) {
               const apiBody = Buffer.from(await apiRes.arrayBuffer())
@@ -648,7 +657,8 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           }
 
           const reqStart = Date.now()
-          const response = await active.worker.fetch(request, active.env, ctx)
+          const staticHit = options.matchStaticAsset?.(active.scriptName, request) ?? null
+          const response = staticHit ?? (await active.worker.fetch(request, active.env, ctx))
           const durationMs = Math.max(0, Date.now() - reqStart)
           options.onHttpCompleted?.(active.scriptName, parsed.method, response.status || 200, durationMs)
 
