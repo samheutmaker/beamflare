@@ -678,6 +678,9 @@ export const installCloudflareGlobals = (): void => {
                   } catch {}
                 }
               })
+              .catch((err) => {
+                ctrlProxy.error(err)
+              })
             return chain
           },
           abort(reason) {
