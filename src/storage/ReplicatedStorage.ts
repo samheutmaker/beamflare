@@ -96,6 +96,7 @@ class MemorySqlCursor<T = Record<string, unknown>> implements SqlStorageCursor<T
 export class QuePaxaStateMachine {
   private readonly kvTable: RawEtsTable<string, string>
   private readonly sqlDbs: RawEtsTable<string, DatabaseSync>
+  private readonly sqlTables: RawEtsTable<string, ReadonlyArray<string>>
   private readonly alarms: RawEtsTable<string, number>
   private readonly alarmListeners: RawEtsTable<string, (ts: number | null) => void>
 
@@ -109,6 +110,12 @@ export class QuePaxaStateMachine {
         writeConcurrency: true
       })
     this.sqlDbs = RawETS.create<string, DatabaseSync>({
+      type: "set",
+      access: "public",
+      readConcurrency: true,
+      writeConcurrency: true
+    })
+    this.sqlTables = RawETS.create<string, ReadonlyArray<string>>({
       type: "set",
       access: "public",
       readConcurrency: true,
@@ -176,6 +183,30 @@ export class QuePaxaStateMachine {
     return db
   }
 
+  trackSqlQueryTables(scopeKey: string, query: string): void {
+    const createRe = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`]?([a-zA-Z_][a-zA-Z0-9_]*)["'`]?/gi
+    const dropRe = /DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?["'`]?([a-zA-Z_][a-zA-Z0-9_]*)["'`]?/gi
+    let list = new Set<string>(this.sqlTables.get(scopeKey) ?? [])
+    let changed = false
+    let m: RegExpExecArray | null
+    while ((m = createRe.exec(query)) !== null) {
+      if (!m[1].startsWith("sqlite_") && !m[1].startsWith("__bf_") && !list.has(m[1])) {
+        list.add(m[1])
+        changed = true
+      }
+    }
+    while ((m = dropRe.exec(query)) !== null) {
+      if (list.delete(m[1])) changed = true
+    }
+    if (changed) {
+      this.sqlTables.set(scopeKey, [...list])
+    }
+  }
+
+  listSqlTables(scopeKey: string): ReadonlyArray<string> {
+    return this.sqlTables.get(scopeKey) ?? []
+  }
+
   getAlarm(scopeKey: string): number | null {
     return this.alarms.get(scopeKey) ?? null
   }
@@ -216,6 +247,7 @@ export class QuePaxaStateMachine {
           this.alarmListeners.get(scope)?.(null)
           break
         case "sql_exec": {
+          this.trackSqlQueryTables(scope, op.query)
           if (skipSqlFromNode !== undefined && op.originNode === skipSqlFromNode) {
             break
           }
@@ -279,6 +311,7 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
         ...bindings: ReadonlyArray<unknown>
       ): SqlStorageCursor<T> {
         const trimmed = query.trim()
+        sm.trackSqlQueryTables(scopeKey, trimmed)
         const upper = trimmed.toUpperCase()
         const returnsRows =
           upper.startsWith("SELECT") ||
@@ -488,6 +521,10 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
 
   async getAlarm(): Promise<number | null> {
     return this.sm.getAlarm(this.scopeKey)
+  }
+
+  listSqlTableNames(): ReadonlyArray<string> {
+    return this.sm.listSqlTables(this.scopeKey)
   }
 
   getAlarmSync(): number | null {

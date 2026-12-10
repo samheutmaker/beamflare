@@ -35,6 +35,7 @@ import {
   type QuePaxaStats
 } from "../consensus/QuePaxa"
 import { BeamflareEventBus, type CloudflareTraceItem } from "../observability/EventBus"
+import { BeamflareMetrics } from "../observability/Metrics"
 import { RouteTable, type RouteEntry } from "../routing/RouteTable"
 import { CronScheduler, type ScriptScheduleEntry } from "./CronScheduler"
 import { QuePaxaStateMachine } from "../storage/ReplicatedStorage"
@@ -385,6 +386,42 @@ export const start = (
 
     const scriptSecrets = new Map<string, Record<string, string>>()
     const scriptEnvs = new Map<string, Record<string, unknown>>()
+    const scriptVersions = new Map<
+      string,
+      Array<{ readonly payload: RemoteDeployPayload; readonly deployedAt: number }>
+    >()
+    const MAX_VERSIONS_PER_SCRIPT = 10
+    const promMetrics = new BeamflareMetrics()
+
+    const recordVersionInHistory = (payload: RemoteDeployPayload, deployedAt: number): void => {
+      let list = scriptVersions.get(payload.scriptName)
+      if (!list) {
+        list = []
+        scriptVersions.set(payload.scriptName, list)
+      }
+      const existingIdx = list.findIndex((v) => v.payload.version === payload.version)
+      if (existingIdx >= 0) {
+        list[existingIdx] = { payload, deployedAt }
+      } else {
+        list.push({ payload, deployedAt })
+        list.sort((a, b) => a.payload.version - b.payload.version)
+        while (list.length > MAX_VERSIONS_PER_SCRIPT) list.shift()
+      }
+    }
+
+    const listScriptVersions = (scriptName: string) => {
+      const current = deployedScripts.get(scriptName)
+      const list = scriptVersions.get(scriptName) ?? []
+      return [...list]
+        .reverse()
+        .map((v) => ({
+          version: v.payload.version,
+          deploymentId: v.payload.deploymentId,
+          etag: v.payload.etag,
+          deployedAt: v.deployedAt,
+          active: current?.version === v.payload.version && current?.etag === v.payload.etag
+        }))
+    }
 
     const persistentDeploysDir = dataDir !== ":memory:" ? path.join(dataDir, "deploys") : null
     const persistentSecretsFile = dataDir !== ":memory:" ? path.join(dataDir, "secrets.json") : null
@@ -670,6 +707,7 @@ export const start = (
 
       scriptEnvs.set(record.scriptName, targetEnv)
       deployedScripts.set(record.scriptName, record)
+      recordVersionInHistory(toDeployPayload(record), record.deployedAt)
       activeScriptName = record.scriptName
       activeWorker = { scriptName: record.scriptName, worker: record.worker, env: targetEnv }
       ;(globalThis as any).__beamflare_env = env
@@ -1017,9 +1055,159 @@ export const start = (
         }
       },
       listSecrets: (scriptName) => Object.keys(scriptSecrets.get(scriptName) ?? {}),
+      listVersions: listScriptVersions,
       getDeployed: (scriptName) => deployedScripts.get(scriptName),
       listDeployed: () => [...deployedScripts.values()],
       getTailWsUrl: (tailId) => `ws://${advertiseHost}:${boundPort}/__beamflare/tail/${tailId}`
+    }
+
+    const rollbackScript = async (
+      scriptName: string,
+      targetVersion?: number
+    ): Promise<Record<string, unknown>> => {
+      const list = scriptVersions.get(scriptName) ?? []
+      if (list.length === 0) {
+        throw new Error(`No deployed versions found for '${scriptName}'`)
+      }
+      const current = deployedScripts.get(scriptName)
+      let chosen: { readonly payload: RemoteDeployPayload; readonly deployedAt: number } | undefined
+      if (targetVersion !== undefined) {
+        chosen = list.find((v) => v.payload.version === targetVersion)
+        if (!chosen) {
+          throw new Error(
+            `Version v${targetVersion} not found for '${scriptName}' (available: ${list.map((v) => `v${v.payload.version}`).join(", ")})`
+          )
+        }
+      } else {
+        // Pick the most recent version that isn't currently active
+        const candidates = [...list].reverse().filter((v) => v.payload.version !== current?.version)
+        chosen = candidates[0] ?? list[list.length - 1]
+      }
+
+      await loadDeployPayloadLocal(chosen.payload, Date.now(), true)
+      eventBus.emit(
+        "wrangler_deploy",
+        `rolled back '${scriptName}' to v${chosen.payload.version} (instant .beam hot-swap)`,
+        {
+          scriptName,
+          version: chosen.payload.version,
+          previousVersion: current?.version ?? null,
+          rollback: true
+        }
+      )
+      const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+      if (peers.length > 0) {
+        await Promise.allSettled(
+          peers.map((peer) =>
+            Effect.runPromise(
+              GenServer.call(
+                { name: NODE_ROUTER_NAME, node: peer },
+                { _tag: "DeployBundle", payload: chosen!.payload } as NodeRouterCall,
+                { timeout: "10 seconds" }
+              )
+            )
+          )
+        )
+      }
+      return {
+        ok: true,
+        scriptName,
+        rolledBackTo: chosen.payload.version,
+        previousVersion: current?.version ?? null,
+        etag: chosen.payload.etag,
+        replicatedPeers: peers.length
+      }
+    }
+
+    const inspectLocalDo = async (
+      bindingName: string,
+      objectIdHex: string,
+      objectName?: string
+    ): Promise<Record<string, unknown>> => {
+      const id = new BeamflareDurableObjectId(objectIdHex, objectName)
+      const actorName = await getOrSpawnLocalActor(bindingName, id)
+      const data = await Effect.runPromise(
+        GenServer.call<Record<string, unknown>, DoActorCall, Error>(
+          actorName,
+          { _tag: "Inspect" },
+          { timeout: "15 seconds" }
+        )
+      )
+      return { ...data, ownerNode: selfNode }
+    }
+
+    const triggerLocalDoAlarm = async (
+      bindingName: string,
+      objectIdHex: string,
+      objectName?: string
+    ): Promise<Record<string, unknown>> => {
+      const id = new BeamflareDurableObjectId(objectIdHex, objectName)
+      const actorName = await getOrSpawnLocalActor(bindingName, id)
+      const data = await Effect.runPromise(
+        GenServer.call<Record<string, unknown>, DoActorCall, Error>(
+          actorName,
+          { _tag: "TriggerAlarm" },
+          { timeout: "15 seconds" }
+        )
+      )
+      return { ...data, bindingName, id: objectIdHex, ownerNode: selfNode }
+    }
+
+    const inspectDo = async (bindingName: string, nameOrHex: string): Promise<Record<string, unknown>> => {
+      const isHex = /^[0-9a-f]{64}$/i.test(nameOrHex)
+      const id = isHex
+        ? new BeamflareDurableObjectId(nameOrHex.toLowerCase())
+        : BeamflareDurableObjectId.fromName(bindingName, nameOrHex)
+      const owner = ownerFor(bindingName, id.toString(), getLiveClusterNodes())
+      if (owner === selfNode) {
+        return await inspectLocalDo(bindingName, id.toString(), id.name)
+      }
+      return await Effect.runPromise(
+        GenServer.call<Record<string, unknown>, NodeRouterCall, Error>(
+          { name: NODE_ROUTER_NAME, node: owner },
+          { _tag: "InspectDo", bindingName, objectIdHex: id.toString(), objectName: id.name },
+          { timeout: "15 seconds" }
+        )
+      )
+    }
+
+    const triggerDoAlarm = async (bindingName: string, nameOrHex: string): Promise<Record<string, unknown>> => {
+      const isHex = /^[0-9a-f]{64}$/i.test(nameOrHex)
+      const id = isHex
+        ? new BeamflareDurableObjectId(nameOrHex.toLowerCase())
+        : BeamflareDurableObjectId.fromName(bindingName, nameOrHex)
+      const owner = ownerFor(bindingName, id.toString(), getLiveClusterNodes())
+      if (owner === selfNode) {
+        return await triggerLocalDoAlarm(bindingName, id.toString(), id.name)
+      }
+      return await Effect.runPromise(
+        GenServer.call<Record<string, unknown>, NodeRouterCall, Error>(
+          { name: NODE_ROUTER_NAME, node: owner },
+          { _tag: "TriggerDoAlarm", bindingName, objectIdHex: id.toString(), objectName: id.name },
+          { timeout: "15 seconds" }
+        )
+      )
+    }
+
+    const renderMetrics = (): string => {
+      const qp = quepaxaCtx ? quepaxaCtx.engine.getStats() : null
+      return promMetrics.renderPrometheus({
+        node: selfNode,
+        liveNodes: getLiveClusterNodes().length,
+        deployedScripts: deployedScripts.size,
+        routes: routeTable.list().length,
+        schedules: cronScheduler.list().length,
+        activeObjects: localActors.raw.size,
+        objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
+        remoteHops: metrics.raw.get("remote_hops") ?? 0,
+        quepaxa: qp
+          ? {
+              committedSlot: qp.lastSlot,
+              phase0Count: qp.phase0FastDecisions,
+              phase2Count: qp.phase2SlowDecisions
+            }
+          : null
+      })
     }
 
     const getStatus = () => {
@@ -1110,6 +1298,8 @@ export const start = (
         handleSyncRoute: applyRouteLocal,
         handleDeleteRoute: deleteRouteLocal,
         handleSyncSchedules: applySchedulesLocal,
+        handleLocalInspect: inspectLocalDo,
+        handleLocalTriggerAlarm: triggerLocalDoAlarm,
         getDeployCatalog,
         getNodeInfo: () => ({
           node: selfNode,
@@ -1202,6 +1392,14 @@ export const start = (
             },
             resolveRoute: (hostHeader, pathname) => routeTable.match(hostHeader, pathname)?.scriptName,
             listRoutes: () => routeTable.list(),
+            listVersions: listScriptVersions,
+            rollbackScript,
+            inspectDo,
+            triggerDoAlarm,
+            renderMetrics,
+            onHttpCompleted: (scriptName, method, status, durationMs) => {
+              promMetrics.recordHttp(scriptName, method, status, durationMs)
+            },
             dispatchTailConsumers,
             wranglerCallbacks,
             apiToken: config.apiToken ?? process.env.BEAMFLARE_API_TOKEN,

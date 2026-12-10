@@ -100,6 +100,17 @@ export interface ActorSummary {
   readonly pendingAlarm: number | null
 }
 
+export interface DurableObjectInspection {
+  readonly bindingName: string
+  readonly id: string
+  readonly name?: string
+  readonly alarm: number | null
+  readonly activeWebSockets: number
+  readonly databaseSize: number
+  readonly kv: ReadonlyArray<{ readonly key: string; readonly value: unknown }>
+  readonly sqlTables: ReadonlyArray<{ readonly name: string; readonly rows: ReadonlyArray<Record<string, unknown>> }>
+}
+
 export interface DurableObjectHost {
   readonly bindingName: string
   readonly id: DurableObjectId
@@ -107,6 +118,8 @@ export interface DurableObjectHost {
   readonly instance: DurableObjectInstance
   readonly invokeFetch: (req: Request) => Promise<Response>
   readonly invokeRpc: (method: string, args: ReadonlyArray<unknown>) => Promise<unknown>
+  readonly inspect: () => Promise<DurableObjectInspection>
+  readonly triggerAlarmNow: () => Promise<{ readonly fired: boolean; readonly hasAlarmHandler: boolean }>
   readonly getSummary: () => ActorSummary
   readonly close: () => void
 }
@@ -296,6 +309,67 @@ export const createDurableObjectHost = (options: {
       })
     },
 
+    inspect(): Promise<DurableObjectInspection> {
+      return enqueueExclusive(async () => {
+        const kvMap = await storage.list({ limit: 500 })
+        const kv: Array<{ readonly key: string; readonly value: unknown }> = []
+        for (const [k, v] of kvMap.entries()) {
+          kv.push({ key: k, value: v })
+        }
+        const sqlTables: Array<{ readonly name: string; readonly rows: ReadonlyArray<Record<string, unknown>> }> = []
+        const tableNames = new Set<string>()
+        if (typeof (storage as any).listSqlTableNames === "function") {
+          for (const tn of (storage as any).listSqlTableNames()) tableNames.add(tn)
+        }
+        try {
+          const tblRows = storage.sql
+            .exec<{ name: string }>(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__bf_%'"
+            )
+            .toArray()
+          for (const tr of tblRows) {
+            if (tr?.name) tableNames.add(tr.name)
+          }
+        } catch {}
+        for (const tName of tableNames) {
+          if (!/^[a-zA-Z0-9_]+$/.test(tName)) continue
+          try {
+            const rows = storage.sql
+              .exec<Record<string, unknown>>(`SELECT * FROM ${tName} LIMIT 100`)
+              .toArray()
+            sqlTables.push({ name: tName, rows })
+          } catch {}
+        }
+        return {
+          bindingName: options.bindingName,
+          id: options.id.toString(),
+          name: options.id.name,
+          alarm: storage.getAlarmSync(),
+          activeWebSockets: activeWebSockets.size,
+          databaseSize: storage.sql.databaseSize,
+          kv,
+          sqlTables
+        }
+      })
+    },
+
+    triggerAlarmNow(): Promise<{ readonly fired: boolean; readonly hasAlarmHandler: boolean }> {
+      return enqueueExclusive(async () => {
+        if (alarmTimer !== null) {
+          clearTimeout(alarmTimer)
+          alarmTimer = null
+        }
+        await storage.deleteAlarm()
+        if (typeof instance.alarm !== "function") {
+          return { fired: false, hasAlarmHandler: false }
+        }
+        options.onAlarmFired?.(options.bindingName, options.id.toString())
+        await instance.alarm()
+        await flushIfNeeded()
+        return { fired: true, hasAlarmHandler: true }
+      })
+    },
+
     getSummary,
 
     close(): void {
@@ -323,6 +397,8 @@ export type DoActorCall =
   | { readonly _tag: "Fetch"; readonly req: Request }
   | { readonly _tag: "FetchSerialized"; readonly req: SerializedRequest }
   | { readonly _tag: "Rpc"; readonly method: string; readonly args: ReadonlyArray<unknown> }
+  | { readonly _tag: "Inspect" }
+  | { readonly _tag: "TriggerAlarm" }
   | { readonly _tag: "Stats" }
 
 export interface DoActorInit {
@@ -368,6 +444,18 @@ export const DurableObjectActorDef = GenServer.define<
       case "Rpc":
         return Effect.tryPromise({
           try: () => host.invokeRpc(msg.method, msg.args),
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((val) => GenServer.reply(val, host)))
+
+      case "Inspect":
+        return Effect.tryPromise({
+          try: () => host.inspect(),
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((val) => GenServer.reply(val, host)))
+
+      case "TriggerAlarm":
+        return Effect.tryPromise({
+          try: () => host.triggerAlarmNow(),
           catch: (e) => (e instanceof Error ? e : new Error(String(e)))
         }).pipe(Effect.map((val) => GenServer.reply(val, host)))
 

@@ -65,6 +65,13 @@ export interface WranglerDeployCallbacks {
   readonly onRouteDelete?: (id: string) => Promise<void>
   readonly listRoutes?: () => ReadonlyArray<RouteEntry>
   readonly onSchedulesPut?: (scriptName: string, crons: ReadonlyArray<string>) => Promise<void>
+  readonly listVersions?: (scriptName: string) => ReadonlyArray<{
+    readonly version: number
+    readonly deploymentId: string
+    readonly etag: string
+    readonly deployedAt: number
+    readonly active: boolean
+  }>
   readonly getDeployed: (scriptName: string) => DeployedScriptRecord | undefined
   readonly listDeployed: () => ReadonlyArray<DeployedScriptRecord>
   readonly getTailWsUrl: (tailId: string, scriptName: string) => string
@@ -623,6 +630,24 @@ export const handleWranglerApiRequest = async (
       environment: parsed.environment ?? "production"
     })
   }
+  const versionsMatch = sub.match(/^scripts\/([^/]+)\/versions$/)
+  if (method === "GET" && versionsMatch) {
+    const scriptName = decodeURIComponent(versionsMatch[1])
+    const versions = callbacks.listVersions ? callbacks.listVersions(scriptName) : []
+    return ok({
+      items: versions.map((v) => ({
+        id: v.deploymentId,
+        number: v.version,
+        metadata: {
+          created_on: new Date(v.deployedAt).toISOString(),
+          source: "wrangler",
+          etag: v.etag,
+          active: v.active
+        }
+      }))
+    })
+  }
+
   const schedulesMatch = sub.match(/^scripts\/([^/]+)\/schedules$/)
   if (schedulesMatch) {
     const scriptName = decodeURIComponent(schedulesMatch[1])
@@ -638,9 +663,6 @@ export const handleWranglerApiRequest = async (
       return ok({ schedules: crons.map((cron) => ({ cron })) })
     }
     return ok({ schedules: [] })
-  }
-  if (/^scripts\/[^/]+\/settings$/.test(sub)) {
-    return ok({ bindings: [], logpush: false, tail_consumers: [] })
   }
 
   // GET /workers/scripts  (list deployed scripts — used by wrangler 4.111.x)
@@ -730,8 +752,18 @@ export const handleWranglerApiRequest = async (
     return ok({ schedules: [] })
   }
 
-  // GET /workers/scripts/:name/deployments
-  if (method === "GET" && /^scripts\/[^/]+\/deployments$/.test(sub)) {
+  // GET|POST /workers/scripts/:name/deployments
+  if (/^scripts\/[^/]+\/deployments$/.test(sub)) {
+    if (method === "POST") {
+      const parsed = body ? JSON.parse(body.toString("utf8")) : {}
+      return ok({
+        id: crypto.randomUUID(),
+        source: "api",
+        strategy: parsed.strategy ?? "percentage",
+        versions: parsed.versions ?? [],
+        created_on: new Date().toISOString()
+      })
+    }
     return ok({ deployments: [] })
   }
 
@@ -774,10 +806,12 @@ export const handleWranglerApiRequest = async (
     return ok([])
   }
 
-  // PUT /workers/scripts/:name  -> ACTUAL LIVE DEPLOYMENT TO BEAM!!
+  // PUT /workers/scripts/:name  OR  POST /workers/scripts/:name/versions (wrangler 4.x gradual deploy!)
+  // -> ACTUAL LIVE DEPLOYMENT TO BEAM!!
   const uploadMatch = sub.match(/^scripts\/([^/]+)$/)
-  if (method === "PUT" && uploadMatch) {
-    const scriptName = decodeURIComponent(uploadMatch[1])
+  const versionUploadMatch = method === "POST" ? sub.match(/^scripts\/([^/]+)\/versions$/) : null
+  if ((method === "PUT" && uploadMatch) || versionUploadMatch) {
+    const scriptName = decodeURIComponent((uploadMatch || versionUploadMatch)![1])
     const t0 = Date.now()
     try {
       if (!body || body.length === 0) {
@@ -805,6 +839,22 @@ export const handleWranglerApiRequest = async (
       console.log(
         `[beamflare] wrangler deploy '${scriptName}' v${version} -> compiled ${record.beamFiles.length} .beam module(s) & hot-loaded in ${startupMs}ms (DOs: ${record.durableObjects.map((d) => `${d.name}:${d.className}`).join(", ") || "none"})`
       )
+
+      if (versionUploadMatch) {
+        return ok({
+          id: record.deploymentId,
+          number: record.version,
+          startup_time_ms: startupMs,
+          resources: {
+            script: {
+              etag: record.etag,
+              handlers: ["fetch"],
+              last_deployed_from: "wrangler"
+            },
+            bindings: []
+          }
+        })
+      }
 
       return ok({
         id: scriptName,

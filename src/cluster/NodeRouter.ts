@@ -49,6 +49,18 @@ export type NodeRouterCall =
   | { readonly _tag: "SyncRoute"; readonly route: RouteEntry }
   | { readonly _tag: "DeleteRoute"; readonly id: string }
   | { readonly _tag: "SyncSchedules"; readonly scriptName: string; readonly crons: ReadonlyArray<string> }
+  | {
+    readonly _tag: "InspectDo"
+    readonly bindingName: string
+    readonly objectIdHex: string
+    readonly objectName?: string
+  }
+  | {
+    readonly _tag: "TriggerDoAlarm"
+    readonly bindingName: string
+    readonly objectIdHex: string
+    readonly objectName?: string
+  }
   | { readonly _tag: "GetDeployCatalog" }
   | { readonly _tag: "GetInfo" }
   | { readonly _tag: "GetFullStatus" }
@@ -80,6 +92,16 @@ export interface NodeRouterHandlers {
   readonly handleSyncRoute?: (route: RouteEntry) => void
   readonly handleDeleteRoute?: (id: string) => void
   readonly handleSyncSchedules?: (scriptName: string, crons: ReadonlyArray<string>) => void
+  readonly handleLocalInspect?: (
+    bindingName: string,
+    objectIdHex: string,
+    objectName?: string
+  ) => Promise<Record<string, unknown>>
+  readonly handleLocalTriggerAlarm?: (
+    bindingName: string,
+    objectIdHex: string,
+    objectName?: string
+  ) => Promise<Record<string, unknown>>
   readonly getDeployCatalog?: () => DeployCatalogSnapshot
   readonly getNodeInfo: () => NodeInfo
   readonly getFullStatus?: () => Record<string, unknown>
@@ -157,6 +179,28 @@ export const NodeRouterDef = GenServer.define<
           handlers.handleSyncSchedules(msg.scriptName, msg.crons)
         }
         return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "InspectDo":
+        return Effect.tryPromise({
+          try: async () => {
+            if (!handlers.handleLocalInspect) {
+              throw new Error("Local DO inspector not configured")
+            }
+            return await handlers.handleLocalInspect(msg.bindingName, msg.objectIdHex, msg.objectName)
+          },
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
+
+      case "TriggerDoAlarm":
+        return Effect.tryPromise({
+          try: async () => {
+            if (!handlers.handleLocalTriggerAlarm) {
+              throw new Error("Local DO alarm trigger not configured")
+            }
+            return await handlers.handleLocalTriggerAlarm(msg.bindingName, msg.objectIdHex, msg.objectName)
+          },
+          catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+        }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
 
       case "GetDeployCatalog":
         return Effect.succeed(

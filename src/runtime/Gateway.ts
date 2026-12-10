@@ -25,6 +25,12 @@ export interface GatewayOptions {
   } | undefined
   readonly resolveRoute?: (hostHeader: string, pathname: string) => string | undefined
   readonly listRoutes?: () => ReadonlyArray<unknown>
+  readonly listVersions?: (scriptName: string) => ReadonlyArray<unknown>
+  readonly rollbackScript?: (scriptName: string, version?: number) => Promise<Record<string, unknown>>
+  readonly inspectDo?: (binding: string, nameOrHex: string) => Promise<Record<string, unknown>>
+  readonly triggerDoAlarm?: (binding: string, nameOrHex: string) => Promise<Record<string, unknown>>
+  readonly renderMetrics?: () => string
+  readonly onHttpCompleted?: (scriptName: string, method: string, status: number, durationMs: number) => void
   readonly dispatchTailConsumers?: (scriptName: string, trace: CloudflareTraceItem) => void
   readonly wranglerCallbacks?: WranglerDeployCallbacks
   readonly apiToken?: string
@@ -291,6 +297,111 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             return
           }
 
+          if (parsed.method === "GET" && (urlPathname === "/metrics" || urlPathname === "/__beamflare/metrics")) {
+            const text = options.renderMetrics ? options.renderMetrics() : ""
+            sendHttp(socket, 200, "text/plain; version=0.0.4; charset=utf-8", Buffer.from(text, "utf8"))
+            upgraded = true
+            return
+          }
+
+          const versionsRouteMatch = urlPathname.match(/^\/__beamflare\/versions\/([^/]+)$/)
+          if (parsed.method === "GET" && versionsRouteMatch) {
+            const scriptName = decodeURIComponent(versionsRouteMatch[1])
+            const versions = options.listVersions ? options.listVersions(scriptName) : []
+            sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify({ scriptName, versions }), "utf8"))
+            upgraded = true
+            return
+          }
+
+          const rollbackRouteMatch = urlPathname.match(/^\/__beamflare\/rollback\/([^/]+)$/)
+          if (parsed.method === "POST" && rollbackRouteMatch) {
+            if (options.apiToken) {
+              const auth = parsed.headers["authorization"] || ""
+              if (auth !== `Bearer ${options.apiToken}`) {
+                sendHttp(socket, 401, "application/json", Buffer.from(JSON.stringify({ error: "Unauthorized" }), "utf8"))
+                upgraded = true
+                return
+              }
+            }
+            const scriptName = decodeURIComponent(rollbackRouteMatch[1])
+            const payload = body && body.length > 0 ? JSON.parse(body.toString("utf8")) : {}
+            if (!options.rollbackScript) {
+              sendHttp(socket, 501, "application/json", Buffer.from(JSON.stringify({ error: "Rollback unsupported" }), "utf8"))
+              upgraded = true
+              return
+            }
+            try {
+              const result = await options.rollbackScript(
+                scriptName,
+                payload.version !== undefined ? Number(payload.version) : undefined
+              )
+              sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(result), "utf8"))
+            } catch (e: any) {
+              sendHttp(
+                socket,
+                400,
+                "application/json",
+                Buffer.from(JSON.stringify({ error: e?.message || String(e) }), "utf8")
+              )
+            }
+            upgraded = true
+            return
+          }
+
+          const inspectAlarmMatch = urlPathname.match(/^\/__beamflare\/inspect\/([^/]+)\/([^/]+)\/trigger-alarm$/)
+          if (parsed.method === "POST" && inspectAlarmMatch) {
+            if (options.apiToken) {
+              const auth = parsed.headers["authorization"] || ""
+              if (auth !== `Bearer ${options.apiToken}`) {
+                sendHttp(socket, 401, "application/json", Buffer.from(JSON.stringify({ error: "Unauthorized" }), "utf8"))
+                upgraded = true
+                return
+              }
+            }
+            if (!options.triggerDoAlarm) {
+              sendHttp(socket, 501, "application/json", Buffer.from(JSON.stringify({ error: "Trigger alarm unsupported" }), "utf8"))
+              upgraded = true
+              return
+            }
+            const binding = decodeURIComponent(inspectAlarmMatch[1])
+            const nameOrHex = decodeURIComponent(inspectAlarmMatch[2])
+            try {
+              const res = await options.triggerDoAlarm(binding, nameOrHex)
+              sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(res), "utf8"))
+            } catch (e: any) {
+              sendHttp(socket, 400, "application/json", Buffer.from(JSON.stringify({ error: e?.message || String(e) }), "utf8"))
+            }
+            upgraded = true
+            return
+          }
+
+          const inspectDoMatch = urlPathname.match(/^\/__beamflare\/inspect\/([^/]+)\/([^/]+)$/)
+          if (parsed.method === "GET" && inspectDoMatch) {
+            if (options.apiToken) {
+              const auth = parsed.headers["authorization"] || ""
+              if (auth !== `Bearer ${options.apiToken}`) {
+                sendHttp(socket, 401, "application/json", Buffer.from(JSON.stringify({ error: "Unauthorized" }), "utf8"))
+                upgraded = true
+                return
+              }
+            }
+            if (!options.inspectDo) {
+              sendHttp(socket, 501, "application/json", Buffer.from(JSON.stringify({ error: "Inspector unsupported" }), "utf8"))
+              upgraded = true
+              return
+            }
+            const binding = decodeURIComponent(inspectDoMatch[1])
+            const nameOrHex = decodeURIComponent(inspectDoMatch[2])
+            try {
+              const res = await options.inspectDo(binding, nameOrHex)
+              sendHttp(socket, 200, "application/json", Buffer.from(JSON.stringify(res), "utf8"))
+            } catch (e: any) {
+              sendHttp(socket, 400, "application/json", Buffer.from(JSON.stringify({ error: e?.message || String(e) }), "utf8"))
+            }
+            upgraded = true
+            return
+          }
+
           if (parsed.method === "GET" && urlPathname === "/__beamflare/dashboard") {
             sendHttp(socket, 200, "text/html; charset=utf-8", Buffer.from(DASHBOARD_HTML, "utf8"))
             upgraded = true
@@ -539,6 +650,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           const reqStart = Date.now()
           const response = await active.worker.fetch(request, active.env, ctx)
           const durationMs = Math.max(0, Date.now() - reqStart)
+          options.onHttpCompleted?.(active.scriptName, parsed.method, response.status || 200, durationMs)
 
           if (options.eventBus || options.dispatchTailConsumers) {
             const headerObj: Record<string, string> = {}

@@ -11,10 +11,9 @@ RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x86_64") && \
     curl -fsSL "https://github.com/ifharry/tsbeam/releases/download/v0.1.0/tsbeam-v0.1.0-${ARCH}-unknown-linux-gnu.tar.gz" \
     | tar -xz -C /usr/local --strip-components=0
 
-# 2. Bake patched tsbeam Erlang runtime (ES2024 fixes, UTF-16 cache, DataView RangeError, SQL CASE WHEN)
-#    and build the native C NIF (`tsbeam_nif.so`)
-ARG TSBEAM_RUNTIME_REPO=https://github.com/samheutmaker/tsbeam.git
-ARG TSBEAM_RUNTIME_REF=fix/es2024-symbols-typedarray-and-runtime-perf
+# 2. Bake upstream sunbeam/tsbeam Erlang runtime & build the native C NIF (`tsbeam_nif.so`)
+ARG TSBEAM_RUNTIME_REPO=https://github.com/ifharry/sunbeam.git
+ARG TSBEAM_RUNTIME_REF=main
 RUN git clone --depth 1 --branch "${TSBEAM_RUNTIME_REF}" "${TSBEAM_RUNTIME_REPO}" /tmp/tsbeam-src && \
     mv /tmp/tsbeam-src/runtime /opt/tsbeam-runtime && \
     rm -rf /tmp/tsbeam-src && \

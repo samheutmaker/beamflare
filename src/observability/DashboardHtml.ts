@@ -351,7 +351,10 @@ export const DASHBOARD_HTML = `<!doctype html>
         <div class="card">
           <div class="section-title">
             <span>Deployed Workers (wrangler deploy)</span>
-            <span id="script-count-pill" class="pill">0 scripts</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <a href="/metrics" target="_blank" style="color:var(--blue);font-size:12px;text-decoration:none">/metrics</a>
+              <span id="script-count-pill" class="pill">0 scripts</span>
+            </div>
           </div>
           <table>
             <thead>
@@ -359,11 +362,47 @@ export const DASHBOARD_HTML = `<!doctype html>
                 <th>Script</th>
                 <th>Version</th>
                 <th>Bindings</th>
-                <th>ETag</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody id="scripts-tbody">
               <tr><td colspan="4" class="empty">Deploy via: CLOUDFLARE_API_BASE_URL=http://host:port/client/v4 npx wrangler deploy</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="two-col" style="margin-top:16px">
+        <div class="card">
+          <div class="section-title">
+            <span>Durable Object State Inspector (KV + SQLite + Alarm)</span>
+            <span id="inspect-owner-pill" class="pill">idle</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <input id="inspect-binding" placeholder="Binding (e.g. FLAG_OVERRIDES)" style="flex:1;min-width:140px;padding:6px 8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;font-size:12px" />
+            <input id="inspect-name" placeholder="Name or 64-hex ID" style="flex:1;min-width:140px;padding:6px 8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;font-size:12px" />
+            <input id="inspect-token" type="password" placeholder="API Token (optional)" style="width:140px;padding:6px 8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;font-size:12px" />
+            <button id="inspect-btn">Inspect</button>
+            <button id="trigger-alarm-btn">Fire Alarm</button>
+          </div>
+          <pre id="inspect-output" style="margin:0;max-height:220px;overflow:auto;background:#0b1220;padding:10px;border-radius:8px;font-size:11px;color:#cbd5e1">Click any DO row above or enter binding + name to inspect live KV, SQLite tables, and alarms.</pre>
+        </div>
+
+        <div class="card">
+          <div class="section-title">
+            <span>Routes &amp; Cron Schedules</span>
+            <span id="routes-count-pill" class="pill">0 routes</span>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th>Pattern / Cron</th>
+                <th>Script</th>
+              </tr>
+            </thead>
+            <tbody id="routes-tbody">
+              <tr><td colspan="3" class="empty">No Host routes or cron triggers registered yet</td></tr>
             </tbody>
           </table>
         </div>
@@ -495,14 +534,14 @@ export const DASHBOARD_HTML = `<!doctype html>
         '</div>';
       }).join("");
 
-      // Render DO table
+      // Render DO table (clickable to inspect!)
       document.getElementById("do-count-pill").textContent = allObjects.length + " actors";
       const doTbody = document.getElementById("do-tbody");
       if (allObjects.length === 0) {
         doTbody.innerHTML = '<tr><td colspan="5" class="empty">No active Durable Objects yet</td></tr>';
       } else {
         doTbody.innerHTML = allObjects.map((o) =>
-          '<tr>' +
+          '<tr style="cursor:pointer" onclick="inspectFromRow(\\'' + o.bindingName + '\\', \\'' + (o.name || o.id) + '\\')">' +
             '<td><span class="badge b-do">' + o.bindingName + '</span></td>' +
             '<td>' + (o.name ? o.name + ' <span style="color:var(--muted)">(' + o.id.slice(0, 8) + ')</span>' : o.id.slice(0, 14) + "…") + '</td>' +
             '<td style="color:var(--blue)">' + shortNode(o.ownerNode) + '</td>' +
@@ -512,7 +551,7 @@ export const DASHBOARD_HTML = `<!doctype html>
         ).join("");
       }
 
-      // Render Deployed Scripts table
+      // Render Deployed Scripts table with instant Rollback button
       const scripts = [...scriptsMap.values()];
       document.getElementById("script-count-pill").textContent = scripts.length + " scripts";
       const sTbody = document.getElementById("scripts-tbody");
@@ -524,11 +563,97 @@ export const DASHBOARD_HTML = `<!doctype html>
             '<td><strong>' + s.name + '</strong></td>' +
             '<td><span class="badge b-deploy">v' + s.version + '</span></td>' +
             '<td>' + (s.durableObjects || []).join(", ") + '</td>' +
-            '<td style="color:var(--muted)">' + (s.etag || "").slice(0, 12) + '</td>' +
+            '<td><button onclick="rollbackWorker(\\'' + s.name + '\\')" style="font-size:11px;padding:3px 8px">Rollback</button></td>' +
+          '</tr>'
+        ).join("");
+      }
+
+      // Render Routes & Schedules table
+      const allRoutes = (nodes[0] && nodes[0].routes) || [];
+      const allSchedules = (nodes[0] && nodes[0].schedules) || [];
+      const routeRows = [
+        ...allRoutes.map((r) => ({ kind: r.kind || "route", pat: r.pattern, script: r.scriptName })),
+        ...allSchedules.flatMap((sc) => (sc.crons || []).map((c) => ({ kind: "cron", pat: c, script: sc.scriptName })))
+      ];
+      document.getElementById("routes-count-pill").textContent = allRoutes.length + " routes / " + allSchedules.length + " crons";
+      const rTbody = document.getElementById("routes-tbody");
+      if (routeRows.length === 0) {
+        rTbody.innerHTML = '<tr><td colspan="3" class="empty">No Host routes or cron triggers registered yet</td></tr>';
+      } else {
+        rTbody.innerHTML = routeRows.map((row) =>
+          '<tr>' +
+            '<td><span class="badge ' + (row.kind === "cron" ? "b-quepaxa" : "b-http") + '">' + row.kind + '</span></td>' +
+            '<td>' + row.pat + '</td>' +
+            '<td><strong>' + row.script + '</strong></td>' +
           '</tr>'
         ).join("");
       }
     }
+
+    function authHeaders() {
+      const tok = (document.getElementById("inspect-token").value || "").trim();
+      return tok ? { Authorization: "Bearer " + tok, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+    }
+
+    window.inspectFromRow = function(binding, name) {
+      document.getElementById("inspect-binding").value = binding;
+      document.getElementById("inspect-name").value = name;
+      void runInspect();
+    };
+
+    async function runInspect() {
+      const b = document.getElementById("inspect-binding").value.trim();
+      const n = document.getElementById("inspect-name").value.trim();
+      if (!b || !n) return;
+      const out = document.getElementById("inspect-output");
+      out.textContent = "Inspecting " + b + "/" + n + "...";
+      try {
+        const res = await fetch("/__beamflare/inspect/" + encodeURIComponent(b) + "/" + encodeURIComponent(n), {
+          headers: authHeaders()
+        });
+        const data = await res.json();
+        document.getElementById("inspect-owner-pill").textContent = data.ownerNode ? "owner: " + shortNode(data.ownerNode) : "status " + res.status;
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (e) {
+        out.textContent = "Inspect error: " + e;
+      }
+    }
+
+    async function runTriggerAlarm() {
+      const b = document.getElementById("inspect-binding").value.trim();
+      const n = document.getElementById("inspect-name").value.trim();
+      if (!b || !n) return;
+      const out = document.getElementById("inspect-output");
+      try {
+        const res = await fetch("/__beamflare/inspect/" + encodeURIComponent(b) + "/" + encodeURIComponent(n) + "/trigger-alarm", {
+          method: "POST",
+          headers: authHeaders()
+        });
+        const data = await res.json();
+        out.textContent = "Trigger alarm result:\\n" + JSON.stringify(data, null, 2);
+        setTimeout(() => void runInspect(), 150);
+      } catch (e) {
+        out.textContent = "Trigger alarm error: " + e;
+      }
+    }
+
+    window.rollbackWorker = async function(scriptName) {
+      try {
+        const res = await fetch("/__beamflare/rollback/" + encodeURIComponent(scriptName), {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        document.getElementById("inspect-output").textContent = "Rollback result:\\n" + JSON.stringify(data, null, 2);
+        void fetchSnapshot();
+      } catch (e) {
+        document.getElementById("inspect-output").textContent = "Rollback error: " + e;
+      }
+    };
+
+    document.getElementById("inspect-btn").addEventListener("click", () => void runInspect());
+    document.getElementById("trigger-alarm-btn").addEventListener("click", () => void runTriggerAlarm());
 
     function badgeFor(ev) {
       if (ev.kind === "http_request") return '<span class="badge b-http">HTTP ' + (ev.data.status || 200) + '</span>';
