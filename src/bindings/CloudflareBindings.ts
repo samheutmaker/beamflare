@@ -1,14 +1,13 @@
 import crypto from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
-import { ETS as RawETS } from "tsbeam"
 import type { QuePaxaEngine } from "../consensus/QuePaxa"
 import type { QuePaxaStateMachine } from "../storage/ReplicatedStorage"
 import type { ExecutionContext, WorkerHandler } from "../types"
 
 // ===========================================================================
 // 1. Cloudflare Rate Limiter Binding (`ratelimits`: `{ limit, period }`)
-//    ETS sliding-window counter with automatic expired-bucket pruning
+//    Sliding-window counter with automatic expired-bucket pruning
 // ===========================================================================
 
 export interface CloudflareRateLimit {
@@ -19,12 +18,7 @@ export const createRateLimitBinding = (
   limit: number,
   periodSeconds: number
 ): CloudflareRateLimit => {
-  const counters = RawETS.create<string, number>({
-    type: "set",
-    access: "public",
-    readConcurrency: true,
-    writeConcurrency: true
-  })
+  const counters = new Map<string, number>()
   const periodMs = Math.max(1, periodSeconds) * 1000
   let lastPrunedBucket = Math.floor(Date.now() / periodMs)
 
@@ -34,7 +28,7 @@ export const createRateLimitBinding = (
       if (bucket > lastPrunedBucket) {
         const prev = lastPrunedBucket
         lastPrunedBucket = bucket
-        for (const [k] of counters.entries()) {
+        for (const k of counters.keys()) {
           const colon = k.indexOf(":")
           if (colon > 0 && Number(k.slice(0, colon)) <= prev) {
             counters.delete(k)
@@ -42,7 +36,8 @@ export const createRateLimitBinding = (
         }
       }
       const composite = `${bucket}:${key}`
-      const count = counters.updateCounter(composite, 1, 0)
+      const count = (counters.get(composite) ?? 0) + 1
+      counters.set(composite, count)
       return { success: count <= limit }
     }
   }
@@ -165,14 +160,7 @@ export const createKVNamespaceBinding = (opts?: KVNamespaceOptions): CloudflareK
   const quepaxa = opts?.quepaxa
   const scopeKey = `__bf_kv:${opts?.namespaceId ?? "default"}`
 
-  const localTbl = quepaxa
-    ? null
-    : RawETS.create<string, KvEntry>({
-        type: "ordered_set",
-        access: "public",
-        readConcurrency: true,
-        writeConcurrency: true
-      })
+  const localTbl = quepaxa ? null : new Map<string, KvEntry>()
 
   const readValid = (key: string): KvEntry | undefined => {
     let entry: KvEntry | undefined
@@ -553,12 +541,7 @@ export const createR2BucketBinding = (opts?: R2BucketOptions) => {
     }
   }
 
-  const tbl = RawETS.create<string, R2StoredObject>({
-    type: "ordered_set",
-    access: "public",
-    readConcurrency: true,
-    writeConcurrency: true
-  })
+  const tbl = new Map<string, R2StoredObject>()
 
   // Hydrate ETS from durable local disk on startup
   if (diskDir) {
@@ -693,12 +676,7 @@ interface CachedHttpEntry {
 }
 
 const createCacheInstance = () => {
-  const tbl = RawETS.create<string, CachedHttpEntry>({
-    type: "set",
-    access: "public",
-    readConcurrency: true,
-    writeConcurrency: true
-  })
+  const tbl = new Map<string, CachedHttpEntry>()
 
   const keyFor = (reqOrUrl: Request | URL | string): string => {
     if (typeof reqOrUrl === "string") return reqOrUrl

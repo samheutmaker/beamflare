@@ -1,7 +1,9 @@
 node_modules/
 dist/
 .tsbeam/
+.beamflare/
 .beamflare-data/
+.dev.vars
 .DS_Store
 *.beam
 *.sqlite

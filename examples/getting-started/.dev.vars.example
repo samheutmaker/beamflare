@@ -1,0 +1,2 @@
+APP_ENV=local
+WELCOME_MESSAGE="Hello from Beamflare on Erlang/OTP 29 BEAM!"

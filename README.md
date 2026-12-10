@@ -274,6 +274,7 @@ npm run test:all
 
 ## Included Examples
 
+- **`examples/getting-started/`** — Full starter app + [5-Minute Getting Started Guide](examples/getting-started/README.md) (`npm run demo:getting-started`: interactive UI, SQLite+KV+Alarm Durable Object, SSE streaming, KV, R2, Rate Limits, Cron, DO inspector & rollback)
 - `examples/cloudflare-hello-world-do/` — Unmodified [`cloudflare/templates/hello-world-do-template`](https://github.com/cloudflare/templates/tree/main/hello-world-do-template) (`npm run demo:hello`)
 - `examples/cloudflare-chat-demo/` — Unmodified [`cloudflare/workers-chat-demo`](https://github.com/cloudflare/workers-chat-demo) (`npm run demo:chat`)
 - `examples/distributed-task-mesh/` — 3-node local QuePaxa cluster demo (`npm run demo:cluster`)
