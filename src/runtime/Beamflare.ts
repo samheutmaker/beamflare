@@ -943,16 +943,32 @@ export const start = (
             vars: manifest.vars ?? {}
           }
           yield* Effect.tryPromise({
-            try: () => loadDeployPayloadLocal(payload, manifest.deployedAt ?? Date.now(), false),
+            try: async () => {
+              await loadDeployPayloadLocal(payload, manifest.deployedAt ?? Date.now(), false)
+              console.log(
+                `[beamflare] restored '${manifest.scriptName}' v${manifest.version} from ${dir} (${beamFiles.length} .beam modules)`
+              )
+              // Warm up large multi-chunk SSR bundles before opening HTTP readiness so LBs never route into cold init
+              if (beamFiles.length >= 50 && process.env.BEAMFLARE_DISABLE_WARMUP !== "1") {
+                const rec = deployedScripts.get(manifest.scriptName)
+                const recEnv = scriptEnvs.get(manifest.scriptName) ?? env
+                if (rec?.worker?.fetch) {
+                  const t0 = Date.now()
+                  const noopCtx = { waitUntil: () => {}, passThroughOnException: () => {} }
+                  try {
+                    const r = await rec.worker.fetch(
+                      new Request(`http://${advertiseHost}:${boundPort}/`),
+                      recEnv,
+                      noopCtx
+                    )
+                    await r?.text?.()
+                    console.log(`[beamflare] warmed up '${manifest.scriptName}' in ${Date.now() - t0}ms`)
+                  } catch {}
+                }
+              }
+            },
             catch: (e) => (e instanceof Error ? e : new Error(String(e)))
           }).pipe(
-            Effect.tap(() =>
-              Effect.sync(() =>
-                console.log(
-                  `[beamflare] restored '${manifest.scriptName}' v${manifest.version} from ${dir} (${beamFiles.length} .beam modules)`
-                )
-              )
-            ),
             Effect.catch((err) =>
               Effect.sync(() => console.error(`[beamflare] failed restoring '${manifest.scriptName}':`, err))
             )

@@ -12,6 +12,8 @@
  */
 import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
+import http from "node:http"
+import net from "node:net"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -331,6 +333,204 @@ async function cmdDev(flags) {
   await new Promise((resolve) => serverChild.on("exit", resolve))
 }
 
+async function cmdLb(flags) {
+  const host = String(flags.host || "127.0.0.1")
+  const port = Number(flags.port || 8080)
+  const intervalMs = Number(flags["health-interval"] || 2000)
+  const rawBackends = String(flags.backends || flags.upstreams || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (rawBackends.length === 0) {
+    throw new Error(
+      "Usage: beamflare lb --host 100.92.44.124 --port 8080 --backends name=http://host:port,..."
+    )
+  }
+
+  const backends = rawBackends.map((entry, idx) => {
+    const eq = entry.indexOf("=")
+    const label = eq > 0 && !entry.slice(0, eq).includes("://") ? entry.slice(0, eq) : `node-${idx + 1}`
+    const urlStr = eq > 0 && !entry.slice(0, eq).includes("://") ? entry.slice(eq + 1) : entry
+    const parsed = new URL(urlStr)
+    return {
+      label,
+      url: urlStr.replace(/\/+$/, ""),
+      hostname: parsed.hostname,
+      port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
+      healthy: true,
+      nodeName: null,
+      lastLatencyMs: null,
+      lastCheckAt: null,
+      requestsServed: 0,
+      failures: 0
+    }
+  })
+
+  async function probeAll() {
+    await Promise.all(
+      backends.map(async (b) => {
+        const t0 = Date.now()
+        try {
+          const ac = new AbortController()
+          const timer = setTimeout(() => ac.abort(), 2000)
+          const r = await fetch(`${b.url}/__beamflare/status`, { signal: ac.signal })
+          clearTimeout(timer)
+          if (r.ok) {
+            const data = await r.json().catch(() => ({}))
+            b.healthy = true
+            b.nodeName = data?.node || b.label
+            b.lastLatencyMs = Date.now() - t0
+          } else {
+            b.healthy = false
+          }
+        } catch {
+          b.healthy = false
+        }
+        b.lastCheckAt = Date.now()
+      })
+    )
+  }
+
+  await probeAll()
+  setInterval(() => {
+    void probeAll()
+  }, intervalMs).unref()
+
+  let rr = 0
+  function orderedCandidates() {
+    const healthy = backends.filter((b) => b.healthy)
+    const pool = healthy.length > 0 ? healthy : backends
+    const start = rr++ % pool.length
+    return [...pool.slice(start), ...pool.slice(0, start)]
+  }
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/__beamflare/lb") {
+      const body = JSON.stringify(
+        {
+          listen: `http://${host}:${port}`,
+          healthyCount: backends.filter((b) => b.healthy).length,
+          totalCount: backends.length,
+          backends: backends.map((b) => ({
+            label: b.label,
+            url: b.url,
+            node: b.nodeName,
+            healthy: b.healthy,
+            lastLatencyMs: b.lastLatencyMs,
+            requestsServed: b.requestsServed,
+            failures: b.failures
+          }))
+        },
+        null,
+        2
+      )
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) })
+      res.end(body)
+      return
+    }
+
+    // Buffer small request bodies so automatic failover retry can replay POST/PUT cleanly
+    const reqChunks = []
+    let bodyBytes = 0
+    const MAX_RETRY_BUFFER = 8 * 1024 * 1024
+    let tooBig = false
+    req.on("data", (chunk) => {
+      bodyBytes += chunk.length
+      if (bodyBytes <= MAX_RETRY_BUFFER) reqChunks.push(chunk)
+      else tooBig = true
+    })
+    req.on("end", () => {
+      const reqBody = !tooBig && reqChunks.length > 0 ? Buffer.concat(reqChunks) : null
+      const candidates = orderedCandidates()
+
+      const tryIndex = (idx) => {
+        if (idx >= candidates.length) {
+          if (!res.headersSent) {
+            res.writeHead(502, { "content-type": "text/plain" })
+            res.end("Bad Gateway: all beamflare upstreams unavailable")
+          }
+          return
+        }
+        const backend = candidates[idx]
+        const headers = { ...req.headers }
+        if (!headers["x-forwarded-for"] && req.socket.remoteAddress) {
+          headers["x-forwarded-for"] = req.socket.remoteAddress
+        }
+        const upstream = http.request(
+          {
+            hostname: backend.hostname,
+            port: backend.port,
+            method: req.method,
+            path: req.url,
+            headers,
+            timeout: 30000
+          },
+          (upRes) => {
+            backend.requestsServed++
+            const outHeaders = { ...upRes.headers, "x-beamflare-upstream": backend.label }
+            res.writeHead(upRes.statusCode || 502, outHeaders)
+            upRes.pipe(res)
+          }
+        )
+        upstream.on("timeout", () => {
+          upstream.destroy(new Error("upstream timeout"))
+        })
+        upstream.on("error", () => {
+          backend.failures++
+          backend.healthy = false
+          if (!res.headersSent) {
+            tryIndex(idx + 1)
+          } else {
+            res.destroy()
+          }
+        })
+        if (reqBody) upstream.end(reqBody)
+        else upstream.end()
+      }
+
+      tryIndex(0)
+    })
+  })
+
+  // Raw TCP WebSocket upgrade passthrough with automatic upstream selection
+  server.on("upgrade", (req, clientSocket, head) => {
+    const candidates = orderedCandidates()
+    const tryWs = (idx) => {
+      if (idx >= candidates.length) {
+        clientSocket.destroy()
+        return
+      }
+      const backend = candidates[idx]
+      const upSocket = net.connect(backend.port, backend.hostname, () => {
+        backend.requestsServed++
+        let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`
+        for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`
+        }
+        raw += "\r\n"
+        upSocket.write(raw)
+        if (head && head.length > 0) upSocket.write(head)
+        upSocket.pipe(clientSocket)
+        clientSocket.pipe(upSocket)
+      })
+      upSocket.on("error", () => {
+        backend.failures++
+        backend.healthy = false
+        tryWs(idx + 1)
+      })
+      clientSocket.on("error", () => upSocket.destroy())
+    }
+    tryWs(0)
+  })
+
+  server.listen(port, host, () => {
+    console.log(
+      `[beamflare lb] listening on http://${host}:${port} -> ${backends.map((b) => `${b.label}(${b.url})`).join(", ")}`
+    )
+  })
+  await new Promise(() => {})
+}
+
 async function main() {
   const { positional, flags } = parseFlags(process.argv.slice(2))
   const cmd = positional[0] || "help"
@@ -343,6 +543,10 @@ async function main() {
 
   if (cmd === "dev") {
     await cmdDev(flags)
+    return
+  }
+  if (cmd === "lb") {
+    await cmdLb(flags)
     return
   }
   if (cmd === "status") {
@@ -397,6 +601,7 @@ async function main() {
 
 Commands:
   beamflare dev [--env <env>] [--port 8787] [--dir .]   Watch, load .dev.vars & hot-reload .beam
+  beamflare lb --host <ip> --port 8080 --backends ...   Health-checked round-robin failover proxy
   beamflare status [--url ...]                          Show node status, scripts, routes & DOs
   beamflare routes [--url ...]                          List active Host + path routes
   beamflare versions <script> [--url ...]               List retained .beam versions for a script

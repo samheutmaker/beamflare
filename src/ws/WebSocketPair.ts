@@ -279,6 +279,39 @@ export const installCloudflareGlobals = (): void => {
     }
   }
   if (typeof (globalThis as any).Intl === "undefined") {
+    const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    const MONTHS_LONG = [
+      "January", "February", "March", "April", "May", "June",
+      "July", "August", "September", "October", "November", "December"
+    ]
+    const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    const WEEKDAYS_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    const CURRENCY_SYMBOLS: Record<string, string> = {
+      USD: "$", EUR: "€", GBP: "£", JPY: "¥", CNY: "¥", CAD: "CA$", AUD: "A$", INR: "₹", KRW: "₩"
+    }
+
+    const addGrouping = (intStr: string): string => intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+
+    const formatDecimalParts = (
+      val: number,
+      minFrac: number,
+      maxFrac: number,
+      useGrouping: boolean
+    ): string => {
+      const factor = Math.pow(10, maxFrac)
+      const rounded = Math.round(val * factor) / factor
+      let fixed = maxFrac > 0 ? rounded.toFixed(maxFrac) : String(Math.round(rounded))
+      if (maxFrac > minFrac && fixed.includes(".")) {
+        const [iPart, fPart] = fixed.split(".")
+        let trimmed = fPart.replace(/0+$/, "")
+        if (trimmed.length < minFrac) trimmed = trimmed.padEnd(minFrac, "0")
+        fixed = trimmed.length > 0 ? `${iPart}.${trimmed}` : iPart
+      }
+      const [iPart, fPart] = fixed.split(".")
+      const grouped = useGrouping ? addGrouping(iPart) : iPart
+      return fPart !== undefined ? `${grouped}.${fPart}` : grouped
+    }
+
     ;(globalThis as any).Intl = {
       DateTimeFormat: class DateTimeFormat {
         private readonly locale: string
@@ -289,7 +322,42 @@ export const installCloudflareGlobals = (): void => {
         }
         format(d?: Date | number): string {
           const dt = d instanceof Date ? d : d !== undefined ? new Date(d) : new Date()
-          return dt.toISOString()
+          if (Number.isNaN(dt.getTime())) return "Invalid Date"
+          const opts = this.options
+          const y = dt.getUTCFullYear()
+          const m = dt.getUTCMonth()
+          const day = dt.getUTCDate()
+          const wd = dt.getUTCDay()
+          if (opts.month || opts.day || opts.year || opts.weekday) {
+            const parts: Array<string> = []
+            if (opts.weekday) {
+              parts.push(opts.weekday === "long" ? WEEKDAYS_LONG[wd] : WEEKDAYS_SHORT[wd])
+            }
+            const monthStr =
+              opts.month === "long"
+                ? MONTHS_LONG[m]
+                : opts.month === "short"
+                ? MONTHS_SHORT[m]
+                : opts.month === "2-digit"
+                ? String(m + 1).padStart(2, "0")
+                : opts.month === "numeric"
+                ? String(m + 1)
+                : ""
+            const dayStr =
+              opts.day === "2-digit" ? String(day).padStart(2, "0") : opts.day === "numeric" ? String(day) : ""
+            const yearStr =
+              opts.year === "2-digit" ? String(y).slice(-2) : opts.year === "numeric" ? String(y) : ""
+            if (opts.month === "short" || opts.month === "long") {
+              const md = [monthStr, dayStr].filter(Boolean).join(" ")
+              const full = yearStr ? (md ? `${md}, ${yearStr}` : yearStr) : md
+              if (parts.length > 0) return `${parts[0]}, ${full}`
+              return full
+            }
+            if (monthStr || dayStr || yearStr) {
+              return [monthStr, dayStr, yearStr].filter(Boolean).join("/")
+            }
+          }
+          return `${m + 1}/${day}/${y}`
         }
         resolvedOptions() {
           return {
@@ -307,8 +375,63 @@ export const installCloudflareGlobals = (): void => {
           this.locale = Array.isArray(locale) ? String(locale[0] ?? "en-US") : String(locale ?? "en-US")
           this.options = options ?? {}
         }
-        format(n: number): string {
-          return String(n)
+        format(raw: number): string {
+          const n = Number(raw)
+          if (!Number.isFinite(n)) return String(n)
+          const opts = this.options
+          const style = (opts.style as string) || "decimal"
+          const notation = (opts.notation as string) || "standard"
+          const useGrouping = opts.useGrouping !== false
+          const neg = n < 0 || Object.is(n, -0)
+          let abs = Math.abs(n)
+          if (style === "percent") abs *= 100
+
+          let suffix = ""
+          if (notation === "compact") {
+            if (abs >= 1e12) {
+              abs /= 1e12
+              suffix = "T"
+            } else if (abs >= 1e9) {
+              abs /= 1e9
+              suffix = "B"
+            } else if (abs >= 1e6) {
+              abs /= 1e6
+              suffix = "M"
+            } else if (abs >= 1e3) {
+              abs /= 1e3
+              suffix = "K"
+            }
+          }
+
+          const defaultMinFrac = style === "currency" && notation !== "compact" ? 2 : 0
+          const defaultMaxFrac =
+            style === "currency"
+              ? notation === "compact"
+                ? 1
+                : 2
+              : style === "percent"
+              ? 0
+              : notation === "compact"
+              ? 1
+              : 3
+          const minFrac =
+            typeof opts.minimumFractionDigits === "number" ? opts.minimumFractionDigits : defaultMinFrac
+          const maxFrac =
+            typeof opts.maximumFractionDigits === "number"
+              ? opts.maximumFractionDigits
+              : Math.max(minFrac, defaultMaxFrac)
+
+          const formatted = formatDecimalParts(abs, minFrac, maxFrac, useGrouping && !suffix) + suffix
+          const sign = neg ? "-" : ""
+          if (style === "currency") {
+            const code = String(opts.currency ?? "USD").toUpperCase()
+            const sym = CURRENCY_SYMBOLS[code] ?? `${code} `
+            return `${sign}${sym}${formatted}`
+          }
+          if (style === "percent") {
+            return `${sign}${formatted}%`
+          }
+          return `${sign}${formatted}`
         }
         resolvedOptions() {
           return { locale: this.locale, ...this.options }
