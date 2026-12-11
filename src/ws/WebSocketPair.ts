@@ -1,4 +1,20 @@
+import * as nodeAssert from "node:assert"
+import * as nodeAsyncHooks from "node:async_hooks"
+import * as nodeBuffer from "node:buffer"
+import * as nodeCrypto from "node:crypto"
+import * as nodeEvents from "node:events"
+import * as nodeFs from "node:fs"
+import * as nodeHttp from "node:http"
 import type net from "node:net"
+import * as nodeOs from "node:os"
+import * as nodePath from "node:path"
+import * as nodeProcess from "node:process"
+import * as nodeQuerystring from "node:querystring"
+import * as nodeStream from "node:stream"
+import * as nodeTimers from "node:timers"
+import * as nodeUrl from "node:url"
+import * as nodeUtil from "node:util"
+import * as nodeZlib from "node:zlib"
 import { createCachesGlobal } from "../bindings/CloudflareBindings"
 import type { CFWebSocket } from "../types"
 import {
@@ -697,6 +713,74 @@ export const installCloudflareGlobals = (): void => {
     ;(globalThis as any).TransformStream = SpecTransformStream
   }
 
+  // Sanitize JS non-unicode RegExp shorthand-escape hyphen ranges (e.g. `[\s-_]`) for Erlang PCRE2
+  if (typeof RegExp === "function") {
+    const NativeRegExp = RegExp
+    const fixPattern = (p: string): string => {
+      if (!/\\[dDsSwW]-/.test(p)) return p
+      let out = ""
+      let inClass = false
+      for (let i = 0; i < p.length; i++) {
+        const ch = p[i]
+        if (ch === "\\" && i + 1 < p.length) {
+          const next = p[i + 1]
+          out += ch + next
+          i++
+          if (inClass && "dDsSwW".includes(next) && p[i + 1] === "-" && p[i + 2] && p[i + 2] !== "]") {
+            out += "\\-"
+            i++
+          }
+          continue
+        }
+        if (ch === "[" && !inClass) inClass = true
+        else if (ch === "]" && inClass) inClass = false
+        out += ch
+      }
+      return out
+    }
+    const WrappedRegExp: any = function (pattern: any, flags?: string) {
+      if (typeof pattern === "string" && (!flags || (!flags.includes("u") && !flags.includes("v")))) {
+        return new NativeRegExp(fixPattern(pattern), flags)
+      }
+      return flags !== undefined ? new NativeRegExp(pattern, flags) : new NativeRegExp(pattern)
+    }
+    WrappedRegExp.prototype = NativeRegExp.prototype
+    Object.setPrototypeOf(WrappedRegExp, NativeRegExp)
+    ;(globalThis as any).RegExp = WrappedRegExp
+  }
+
+  // Node 22+ & Cloudflare workerd `process.getBuiltinModule(id)` (used by unenv / @cloudflare/vite-plugin)
+  if (typeof process === "object" && process && typeof (process as any).getBuiltinModule !== "function") {
+    const builtins: Record<string, unknown> = {
+      assert: nodeAssert,
+      async_hooks: nodeAsyncHooks,
+      buffer: nodeBuffer,
+      crypto: nodeCrypto,
+      events: nodeEvents,
+      fs: nodeFs,
+      http: nodeHttp,
+      os: nodeOs,
+      path: nodePath,
+      process: nodeProcess,
+      querystring: nodeQuerystring,
+      stream: nodeStream,
+      timers: nodeTimers,
+      url: nodeUrl,
+      util: nodeUtil,
+      zlib: nodeZlib
+    }
+    const getBuiltinModule = (id: string) => {
+      const normalized = String(id).startsWith("node:") ? String(id).slice(5) : String(id)
+      return builtins[normalized]
+    }
+    ;(process as any).getBuiltinModule = getBuiltinModule
+    if (typeof (nodeProcess as any).getBuiltinModule !== "function") {
+      try {
+        ;(nodeProcess as any).getBuiltinModule = getBuiltinModule
+      } catch {}
+    }
+  }
+
   // Spec-compliant ReadableStream.from() (used by @opennextjs/cloudflare CustomRequest on POST/PUT bodies)
   if (
     typeof ReadableStream === "function" &&
@@ -991,6 +1075,32 @@ export const installCloudflareGlobals = (): void => {
         return null
       }
 
+      const ensureSignal = (req: any, input: any, init: any) => {
+        const sig = init?.signal ?? (input && typeof input === "object" ? input.signal : undefined) ?? req.signal
+        const finalSig = sig ?? new AbortController().signal
+        if (typeof finalSig.throwIfAborted !== "function") {
+          finalSig.throwIfAborted = function () {
+            if (this.aborted) throw this.reason ?? new Error("This operation was aborted")
+          }
+        }
+        try {
+          if (!req.signal) {
+            Object.defineProperty(req, "signal", {
+              value: finalSig,
+              enumerable: true,
+              configurable: true,
+              writable: true
+            })
+          }
+        } catch {}
+      }
+
+      if (typeof AbortSignal === "function" && typeof (AbortSignal.prototype as any).throwIfAborted !== "function") {
+        ;(AbortSignal.prototype as any).throwIfAborted = function () {
+          if (this.aborted) throw this.reason ?? new Error("This operation was aborted")
+        }
+      }
+
       class WrappedRequest extends NativeRequest {
         constructor(input: any, init?: any) {
           const initBody = init?.body
@@ -998,6 +1108,7 @@ export const installCloudflareGlobals = (): void => {
           if (asStream) {
             const { body: _b, ...restInit } = init
             super(input, restInit)
+            ensureSignal(this, input, restInit)
             let streamBody: ReadableStream<any> = asStream
             Object.defineProperty(this, "body", {
               get() {
@@ -1021,12 +1132,14 @@ export const installCloudflareGlobals = (): void => {
               return new WrappedRequest(this.url, {
                 method: this.method,
                 headers: this.headers,
+                signal: (this as any).signal,
                 body: s2
               })
             }
             return
           }
           super(input, init)
+          ensureSignal(this, input, init)
           if (initBody !== null && initBody !== undefined) {
             let lazyStream: ReadableStream<Uint8Array> | null = null
             Object.defineProperty(this, "body", {

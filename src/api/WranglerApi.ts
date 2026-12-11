@@ -272,20 +272,6 @@ const compileAndLoadUploadedWorker = async (options: {
       // Strip sourceMappingURL comments to keep compile clean
       code = code.replace(/\/\/# sourceMappingURL=.*$/gm, "")
       fs.writeFileSync(targetPath, code, "utf8")
-      // Normalize esbuild minified patterns & large flat bundles for OTP 29 BEAM
-      // (`super(), this.x = ...`, named class expressions, and >300 top-level bindings -> chunked `__bf_s`)
-      try {
-        const normalizerPath = path.resolve(process.cwd(), "src/api/normalizeBundle.mjs")
-        if (fs.existsSync(normalizerPath)) {
-          execFileSync("node", [normalizerPath, targetPath], {
-            cwd: process.cwd(),
-            stdio: "pipe",
-            timeout: 30000
-          })
-        }
-      } catch {
-        // Proceed with original source if node/typescript normalizer is unavailable
-      }
       rewrittenNames.add(fileName)
     } else if (fileName.endsWith(".html") || fileName.endsWith(".txt")) {
       // Wrangler uploads text/data assets as synthetic modules
@@ -297,6 +283,20 @@ const compileAndLoadUploadedWorker = async (options: {
     } else {
       fs.writeFileSync(targetPath, part.data)
     }
+  }
+
+  // Batch-normalize all uploaded JS modules in ONE Node invocation (100x faster for multi-chunk apps!)
+  try {
+    const normalizerPath = path.resolve(process.cwd(), "src/api/normalizeBundle.mjs")
+    if (fs.existsSync(normalizerPath) && rewrittenNames.size > 0) {
+      execFileSync("node", [normalizerPath, srcDir], {
+        cwd: process.cwd(),
+        stdio: "pipe",
+        timeout: 180000
+      })
+    }
+  } catch {
+    // Proceed with original source if node/typescript normalizer is unavailable
   }
 
   // Rename main module to a versioned unique filename so multiple deployed scripts
@@ -341,6 +341,7 @@ const compileAndLoadUploadedWorker = async (options: {
   // Dynamically import the freshly hot-loaded BEAM module with an isolated OTel global registry
   // so multiple `@inference-net/otel-cf-workers` scripts can coexist in one BEAM VM cleanly!
   const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
+  const savedProcess = globalThis.process
   const isolatedOtel: Record<string, unknown> = {}
   ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
   let modExports: Record<string, any>
@@ -348,6 +349,9 @@ const compileAndLoadUploadedWorker = async (options: {
     modExports = await import(entryModAtom)
   } finally {
     ;(globalThis as any)[OTEL_GLOBAL_SYM] = prevOtel
+    if (globalThis.process !== savedProcess) {
+      ;(globalThis as any).process = savedProcess
+    }
   }
   const rawDefault = modExports.default
   if (

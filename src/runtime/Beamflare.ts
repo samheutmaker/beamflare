@@ -754,6 +754,7 @@ export const start = (
       }
       RawHotReload.upgradeFromDir(stageBeamDir)
       const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
+      const savedProcess = globalThis.process
       const isolatedOtel: Record<string, unknown> = {}
       ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
       let modExports: Record<string, any>
@@ -761,6 +762,9 @@ export const start = (
         modExports = await import(payload.entryModAtom)
       } finally {
         ;(globalThis as any)[OTEL_GLOBAL_SYM] = prevOtel
+        if (globalThis.process !== savedProcess) {
+          ;(globalThis as any).process = savedProcess
+        }
       }
       const durableObjects: Array<DurableObjectBindingConfig> = payload.doBindingSpecs.map((spec) => ({
         name: spec.name,
@@ -975,19 +979,48 @@ export const start = (
             durableObjects: record.durableObjects.map((d) => `${d.name}:${d.className}`)
           }
         )
-        // Replicate compiled .beam bundle to all live peer nodes in the BEAM cluster!
+        // Replicate compiled .beam bundle (and chunked static asset blobs) to all live peer nodes!
         const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
         if (peers.length > 0) {
+          const allBlobs = payload.assets?.blobs ?? []
+          const CHUNK_BYTES = 4 * 1024 * 1024
+          const chunks: Array<Array<{ readonly hash: string; readonly bytesBase64: string }>> = []
+          let cur: Array<{ readonly hash: string; readonly bytesBase64: string }> = []
+          let curBytes = 0
+          for (const blob of allBlobs) {
+            if (cur.length > 0 && curBytes + blob.bytesBase64.length > CHUNK_BYTES) {
+              chunks.push(cur)
+              cur = []
+              curBytes = 0
+            }
+            cur.push(blob)
+            curBytes += blob.bytesBase64.length
+          }
+          if (cur.length > 0) chunks.push(cur)
+
+          const lightPayload: RemoteDeployPayload = payload.assets
+            ? { ...payload, assets: { ...payload.assets, blobs: [] } }
+            : payload
+
           await Promise.allSettled(
-            peers.map((peer) =>
-              Effect.runPromise(
+            peers.map(async (peer) => {
+              for (const blobChunk of chunks) {
+                await Effect.runPromise(
+                  GenServer.call(
+                    { name: NODE_ROUTER_NAME, node: peer },
+                    { _tag: "SyncAssetBlobs", blobs: blobChunk } as NodeRouterCall,
+                    { timeout: "60 seconds" }
+                  )
+                )
+              }
+              await Effect.runPromise(
                 GenServer.call(
                   { name: NODE_ROUTER_NAME, node: peer },
-                  { _tag: "DeployBundle", payload } as NodeRouterCall,
-                  { timeout: "15 seconds" }
+                  { _tag: "DeployBundle", payload: lightPayload } as NodeRouterCall,
+                  { timeout: "120 seconds" }
                 )
               )
-            )
+            })
           )
         }
       },
@@ -1335,6 +1368,11 @@ export const start = (
         handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
           rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
         handleRemoteDeploy,
+        handleSyncAssetBlobs: (blobs) => {
+          for (const b of blobs) {
+            assetsStore.putBlob(b.hash, Buffer.from(b.bytesBase64, "base64"))
+          }
+        },
         handleSyncSecret: applySecretLocal,
         handleDeleteSecret: deleteSecretLocal,
         handleSyncRoute: applyRouteLocal,
@@ -1369,7 +1407,7 @@ export const start = (
               GenServer.call<DeployCatalogSnapshot, NodeRouterCall, Error>(
                 { name: NODE_ROUTER_NAME, node: peer },
                 { _tag: "GetDeployCatalog" },
-                { timeout: "10 seconds" }
+                { timeout: "120 seconds" }
               )
             )
             syncedPeers.add(peer)

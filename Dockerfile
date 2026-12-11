@@ -11,10 +11,11 @@ RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x86_64") && \
     curl -fsSL "https://github.com/ifharry/tsbeam/releases/download/v0.1.0/tsbeam-v0.1.0-${ARCH}-unknown-linux-gnu.tar.gz" \
     | tar -xz -C /usr/local --strip-components=0
 
-# 2. Bake upstream sunbeam/tsbeam Erlang runtime & build the native C NIF (`tsbeam_nif.so`)
+# 2. Bake matching sunbeam/tsbeam Erlang runtime & build the native C NIF (`tsbeam_nif.so`)
 ARG TSBEAM_RUNTIME_REPO=https://github.com/ifharry/sunbeam.git
-ARG TSBEAM_RUNTIME_REF=main
-RUN git clone --depth 1 --branch "${TSBEAM_RUNTIME_REF}" "${TSBEAM_RUNTIME_REPO}" /tmp/tsbeam-src && \
+ARG TSBEAM_RUNTIME_REF=15b42ca
+RUN git clone "${TSBEAM_RUNTIME_REPO}" /tmp/tsbeam-src && \
+    git -C /tmp/tsbeam-src checkout "${TSBEAM_RUNTIME_REF}" && \
     mv /tmp/tsbeam-src/runtime /opt/tsbeam-runtime && \
     rm -rf /tmp/tsbeam-src && \
     chmod +x /opt/tsbeam-runtime/nif/build_nif.sh && \

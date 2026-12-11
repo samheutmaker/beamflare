@@ -213,8 +213,15 @@ export class AssetsStore {
     if (!session) {
       return { jwt: null }
     }
-    if (session.neededHashes.size === 0) {
-      this.uploadSessions.delete(uploadJwt)
+    // Verify completion against persisted blobs (race-free under concurrent multi-bucket uploads!)
+    let allPresent = true
+    for (const entry of Object.values(session.manifest)) {
+      if (entry?.hash && !this.hasBlob(entry.hash)) {
+        allPresent = false
+        break
+      }
+    }
+    if (allPresent) {
       return { jwt: session.completionJwt }
     }
     return { jwt: null }

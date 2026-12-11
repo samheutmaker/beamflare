@@ -47,6 +47,10 @@ export type NodeRouterCall =
     readonly args: ReadonlyArray<unknown>
   }
   | { readonly _tag: "DeployBundle"; readonly payload: RemoteDeployPayload }
+  | {
+    readonly _tag: "SyncAssetBlobs"
+    readonly blobs: ReadonlyArray<{ readonly hash: string; readonly bytesBase64: string }>
+  }
   | { readonly _tag: "SyncSecret"; readonly scriptName: string; readonly name: string; readonly value: string }
   | { readonly _tag: "DeleteSecret"; readonly scriptName: string; readonly name: string }
   | { readonly _tag: "SyncRoute"; readonly route: RouteEntry }
@@ -90,6 +94,7 @@ export interface NodeRouterHandlers {
     args: ReadonlyArray<unknown>
   ) => Promise<unknown>
   readonly handleRemoteDeploy?: (payload: RemoteDeployPayload) => Promise<void>
+  readonly handleSyncAssetBlobs?: (blobs: ReadonlyArray<{ readonly hash: string; readonly bytesBase64: string }>) => void
   readonly handleSyncSecret?: (scriptName: string, name: string, value: string) => void
   readonly handleDeleteSecret?: (scriptName: string, name: string) => void
   readonly handleSyncRoute?: (route: RouteEntry) => void
@@ -152,6 +157,12 @@ export const NodeRouterDef = GenServer.define<
           },
           catch: (e) => (e instanceof Error ? e : new Error(String(e)))
         }).pipe(Effect.map((res) => GenServer.reply(res, handlers)))
+
+      case "SyncAssetBlobs":
+        if (handlers.handleSyncAssetBlobs) {
+          handlers.handleSyncAssetBlobs(msg.blobs)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
 
       case "SyncSecret":
         if (handlers.handleSyncSecret) {

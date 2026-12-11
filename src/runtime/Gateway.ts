@@ -64,7 +64,7 @@ interface ParsedHttpHead {
 
 const VALID_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 const MAX_HEADER_BYTES = 64 * 1024
-const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_BODY_BYTES = 192 * 1024 * 1024
 
 const parseHttpHead = (buf: Buffer): ParsedHttpHead | "invalid" | null => {
   const sep = buf.indexOf("\r\n\r\n")

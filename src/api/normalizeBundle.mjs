@@ -660,8 +660,61 @@ function passPreserveFunctionToString(src, fileName) {
   return applyEdits(src, edits)
 }
 
+/**
+ * In JS non-unicode RegExps, `[\s-_]` treats `-` after a shorthand escape (`\s`, `\d`, `\w`, etc.)
+ * as a literal hyphen, whereas Erlang's PCRE2 rejects it as an invalid range. Escape `\-` inside
+ * character classes of non-`u`/`v` regex literals so libraries like `lucide-react` work cleanly.
+ */
+function sanitizeRegexPatternForPcre(pattern) {
+  let out = ""
+  let inClass = false
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === "\\" && i + 1 < pattern.length) {
+      const next = pattern[i + 1]
+      out += ch + next
+      i++
+      if (inClass && "dDsSwW".includes(next) && pattern[i + 1] === "-" && pattern[i + 2] && pattern[i + 2] !== "]") {
+        out += "\\-"
+        i++
+      }
+      continue
+    }
+    if (ch === "[" && !inClass) inClass = true
+    else if (ch === "]" && inClass) inClass = false
+    out += ch
+  }
+  return out
+}
+
+function passNormalizeRegexCharClasses(src, fileName) {
+  if (!/\\[dDsSwW]-/.test(src)) return src
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const edits = []
+  function visit(n) {
+    if (ts.isRegularExpressionLiteral(n)) {
+      const raw = n.getText(sf)
+      const lastSlash = raw.lastIndexOf("/")
+      if (lastSlash > 0) {
+        const body = raw.slice(1, lastSlash)
+        const flags = raw.slice(lastSlash + 1)
+        if (!flags.includes("u") && !flags.includes("v")) {
+          const fixed = sanitizeRegexPatternForPcre(body)
+          if (fixed !== body) {
+            edits.push({ a: n.getStart(sf), b: n.getEnd(), text: `/${fixed}/${flags}` })
+          }
+        }
+      }
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return applyEdits(src, edits)
+}
+
 export function normalizeBundleSource(src, fileName = "index.js") {
-  let out = passPreserveFunctionToString(src, fileName)
+  let out = passNormalizeRegexCharClasses(src, fileName)
+  out = passPreserveFunctionToString(out, fileName)
   out = passSplitSuperComma(out, fileName)
   out = passStaticSelfRefToThis(out, fileName)
   out = passNamedClassExpressions(out, fileName)
@@ -671,10 +724,28 @@ export function normalizeBundleSource(src, fileName = "index.js") {
   return out
 }
 
-// CLI mode: `node normalizeBundle.mjs <filePath>`
+// CLI mode: `node normalizeBundle.mjs <fileOrDir> [moreFilesOrDirs...]`
 if (process.argv[1] && process.argv[1].endsWith("normalizeBundle.mjs") && process.argv[2]) {
-  const p = process.argv[2]
-  const src = fs.readFileSync(p, "utf8")
-  const out = normalizeBundleSource(src, p)
-  if (out !== src) fs.writeFileSync(p, out, "utf8")
+  const normalizeFile = (p) => {
+    const src = fs.readFileSync(p, "utf8")
+    const out = normalizeBundleSource(src, p)
+    if (out !== src) fs.writeFileSync(p, out, "utf8")
+  }
+  const walk = (target) => {
+    const st = fs.statSync(target)
+    if (st.isDirectory()) {
+      for (const ent of fs.readdirSync(target, { withFileTypes: true })) {
+        const full = `${target}/${ent.name}`
+        if (ent.isDirectory()) walk(full)
+        else if (ent.isFile() && /\.(?:m?js|cjs)$/.test(ent.name) && !ent.name.startsWith("__bf_")) {
+          normalizeFile(full)
+        }
+      }
+    } else if (st.isFile()) {
+      normalizeFile(target)
+    }
+  }
+  for (const arg of process.argv.slice(2)) {
+    walk(arg)
+  }
 }
