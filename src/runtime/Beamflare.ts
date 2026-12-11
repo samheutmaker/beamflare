@@ -12,6 +12,8 @@ import {
   type WranglerDeployCallbacks
 } from "../api/WranglerApi"
 import { AssetsStore } from "../bindings/AssetsStore"
+import { createD1DatabaseBinding, type D1Database } from "../bindings/D1Binding"
+import { QueueBroker, type QueueConsumerConfig } from "../bindings/QueueBinding"
 import {
   createAnalyticsEngineBinding,
   createKVNamespaceBinding,
@@ -625,6 +627,89 @@ export const start = (
       return kv
     }
 
+    const d1Databases = new Map<string, D1Database>()
+    const getOrCreateD1Binding = (databaseId: string): D1Database => {
+      let db = d1Databases.get(databaseId)
+      if (!db) {
+        db = createD1DatabaseBinding({
+          databaseId,
+          dataDir,
+          nodeName: selfNode,
+          quepaxa: quepaxaCtx
+        })
+        d1Databases.set(databaseId, db)
+      }
+      return db
+    }
+
+    const persistentQueueConsumersFile =
+      dataDir !== ":memory:" ? path.join(dataDir, "queue-consumers.json") : null
+    const persistQueueConsumers = (): void => {
+      if (!persistentQueueConsumersFile) return
+      try {
+        fs.mkdirSync(path.dirname(persistentQueueConsumersFile), { recursive: true })
+        const tmp = `${persistentQueueConsumersFile}.tmp.${Date.now()}`
+        fs.writeFileSync(tmp, JSON.stringify(queueBroker.listConsumers(), null, 2), "utf8")
+        fs.renameSync(tmp, persistentQueueConsumersFile)
+      } catch {}
+    }
+
+    const queueReadyEts = yield* ETS.make<string, any>({ type: "ordered_set" }).pipe(
+      Effect.mapError((e) => new Error(e.message))
+    )
+    const queueDelayedEts = yield* ETS.make<string, any>({ type: "ordered_set" }).pipe(
+      Effect.mapError((e) => new Error(e.message))
+    )
+    const queueSeqEts = yield* ETS.make<string, number>({ type: "set" }).pipe(
+      Effect.mapError((e) => new Error(e.message))
+    )
+
+    const queueBroker = new QueueBroker({
+      dataDir,
+      readyEts: queueReadyEts.raw,
+      delayedEts: queueDelayedEts.raw,
+      seqEts: queueSeqEts.raw,
+      invokeConsumer: async (scriptName, batch, ctx) => {
+        const rec = deployedScripts.get(scriptName)
+        if (!rec?.queueHandler) {
+          throw new Error(`Queue consumer script '${scriptName}' has no exported queue() handler`)
+        }
+        const recEnv = scriptEnvs.get(scriptName) ?? env
+        await rec.queueHandler(batch, recEnv, ctx)
+      },
+      forwardToOwner: async (queueName, items) => {
+        const liveNodes = getLiveClusterNodes()
+        if (liveNodes.length <= 1) return false
+        const ownerNode = ownerFor("queue", queueName, liveNodes)
+        if (ownerNode === selfNode) return false
+        await Effect.runPromise(
+          GenServer.call(
+            { name: NODE_ROUTER_NAME, node: ownerNode },
+            { _tag: "QueueEnqueue", queueName, items } as NodeRouterCall,
+            { timeout: "10 seconds" }
+          )
+        )
+        return true
+      },
+      onEvent: (kind, summary, data) => {
+        eventBus.emit(kind as any, summary, data)
+      }
+    })
+
+    if (persistentQueueConsumersFile && fs.existsSync(persistentQueueConsumersFile)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(persistentQueueConsumersFile, "utf8")) as ReadonlyArray<QueueConsumerConfig>
+        if (Array.isArray(saved)) {
+          for (const c of saved) queueBroker.registerConsumer(c)
+        }
+      } catch {}
+    }
+
+    const applyQueueConsumerLocal = (consumer: QueueConsumerConfig): void => {
+      queueBroker.registerConsumer(consumer)
+      persistQueueConsumers()
+    }
+
     const materializeExtraBinding = (spec: ExtraBindingSpec, scriptName: string): unknown => {
       switch (spec.type) {
         case "ratelimit":
@@ -643,6 +728,10 @@ export const start = (
           return { id: instanceNonce, tag: "", timestamp: new Date().toISOString() }
         case "kv_namespace":
           return getOrCreateKvBinding(spec.namespaceId ?? spec.name)
+        case "d1":
+          return getOrCreateD1Binding(spec.databaseId ?? spec.name)
+        case "queue":
+          return queueBroker.createProducerBinding(spec.queueName ?? spec.name)
         case "r2_bucket":
           return createR2BucketBinding({
             bucketName: spec.bucketName ?? spec.name,
@@ -822,6 +911,18 @@ export const start = (
               }
             }
           : undefined
+      const queueHandler =
+        typeof rawDefault?.queue === "function"
+          ? async (batch: any, reqEnv: any, ctx: any) => {
+              const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+              ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+              try {
+                return await rawDefault.queue(batch, reqEnv, ctx)
+              } finally {
+                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+              }
+            }
+          : undefined
       // Release large in-memory base64 .beam strings once staged on disk (loaded lazily for peer sync)
       const retainInRam = !stageBeamDir || !fs.existsSync(stageBeamDir)
       await activateDeployedRecord({
@@ -833,6 +934,7 @@ export const start = (
         worker: wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel),
         scheduledHandler,
         tailHandler,
+        queueHandler,
         tailConsumers: payload.tailConsumers ?? [],
         durableObjects,
         extraBindings: (payload.extraBindings ?? []) as ReadonlyArray<ExtraBindingSpec>,
@@ -863,7 +965,8 @@ export const start = (
         secrets,
         routes: routeTable.list(),
         schedules: cronScheduler.list(),
-        assets: assetsStore.listAllSyncPayloads()
+        assets: assetsStore.listAllSyncPayloads(),
+        queueConsumers: queueBroker.listConsumers()
       }
     }
 
@@ -1146,6 +1249,30 @@ export const start = (
         const kv = getOrCreateKvBinding(namespaceId)
         await kv.delete(key)
       },
+      onD1Query: async (databaseId, sql, params) => {
+        const db = getOrCreateD1Binding(databaseId)
+        const ps = params && params.length > 0 ? db.prepare(sql).bind(...params) : db.prepare(sql)
+        const res = await ps.all()
+        return { results: res.results, success: true as const, meta: res.meta as unknown as Record<string, unknown> }
+      },
+      onQueueConsumerPut: async (consumer) => {
+        applyQueueConsumerLocal(consumer)
+        const peers = getLiveClusterNodes().filter((n) => n !== selfNode)
+        if (peers.length > 0) {
+          await Promise.allSettled(
+            peers.map((peer) =>
+              Effect.runPromise(
+                GenServer.call(
+                  { name: NODE_ROUTER_NAME, node: peer },
+                  { _tag: "SyncQueueConsumer", consumer } as NodeRouterCall,
+                  { timeout: "5 seconds" }
+                )
+              )
+            )
+          )
+        }
+      },
+      listQueueConsumers: () => queueBroker.listConsumers(),
       listSecrets: (scriptName) => Object.keys(scriptSecrets.get(scriptName) ?? {}),
       listVersions: listScriptVersions,
       getDeployed: (scriptName) => deployedScripts.get(scriptName),
@@ -1328,6 +1455,7 @@ export const start = (
         })),
         routes: routeTable.list(),
         schedules: cronScheduler.list(),
+        queues: queueBroker.listStats(),
         activeObjects: localActors.raw.size,
         objects,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
@@ -1395,6 +1523,8 @@ export const start = (
         handleSyncRoute: applyRouteLocal,
         handleDeleteRoute: deleteRouteLocal,
         handleSyncSchedules: applySchedulesLocal,
+        handleSyncQueueConsumer: applyQueueConsumerLocal,
+        handleQueueEnqueue: (queueName, items) => queueBroker.enqueueLocal(queueName, items),
         handleLocalInspect: inspectLocalDo,
         handleLocalTriggerAlarm: triggerLocalDoAlarm,
         getDeployCatalog,
@@ -1450,6 +1580,9 @@ export const start = (
             for (const sch of catalog.schedules ?? []) {
               applySchedulesLocal(sch.scriptName, sch.crons)
             }
+            for (const qc of catalog.queueConsumers ?? []) {
+              applyQueueConsumerLocal(qc)
+            }
           } catch {
             // Peer NodeRouter may still be starting; retry on next tick
           }
@@ -1471,7 +1604,11 @@ export const start = (
         }, 400)
         return timer
       }),
-      (timer) => Effect.sync(() => clearInterval(timer))
+      (timer) =>
+        Effect.sync(() => {
+          clearInterval(timer)
+          queueBroker.stop()
+        })
     )
 
     // 4. Start HTTP/1.1 + RFC 6455 WebSocket Gateway (auto-closed on Scope exit)

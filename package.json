@@ -26,6 +26,8 @@
     "test:track-a": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/track-a-e2e.mjs",
     "test:track-b": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/track-b-e2e.mjs",
     "test:frameworks": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/frameworks-e2e.mjs",
+    "test:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/d1-queues-e2e.mjs",
+    "bench:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/bench-d1-queues-vs-workerd.mjs",
     "test:inference": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/inference-migration-e2e.mjs",
     "test:all": "npm run typecheck && npm test && npm run test:spec && npm run test:security && npm run test:cluster && npm run test:chaos && npm run test:wrangler && npm run test:obs && npm run test:prod && npm run test:track-a && npm run test:track-b && npm run test:load",
     "demo:getting-started": "node bin/beamflare.mjs dev --port 8787 --dir examples/getting-started",

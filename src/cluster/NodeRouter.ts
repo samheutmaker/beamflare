@@ -1,6 +1,7 @@
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
 import type { AssetsSyncPayload } from "../bindings/AssetsStore"
+import type { QueueConsumerConfig, WireQueueItem } from "../bindings/QueueBinding"
 import type { RouteEntry } from "../routing/RouteTable"
 import type { ScriptScheduleEntry } from "../runtime/CronScheduler"
 import type { SerializedRequest, SerializedResponse } from "../types"
@@ -28,6 +29,7 @@ export interface DeployCatalogSnapshot {
   readonly routes: ReadonlyArray<RouteEntry>
   readonly schedules: ReadonlyArray<ScriptScheduleEntry>
   readonly assets: ReadonlyArray<AssetsSyncPayload>
+  readonly queueConsumers?: ReadonlyArray<QueueConsumerConfig>
 }
 
 export type NodeRouterCall =
@@ -56,6 +58,8 @@ export type NodeRouterCall =
   | { readonly _tag: "SyncRoute"; readonly route: RouteEntry }
   | { readonly _tag: "DeleteRoute"; readonly id: string }
   | { readonly _tag: "SyncSchedules"; readonly scriptName: string; readonly crons: ReadonlyArray<string> }
+  | { readonly _tag: "SyncQueueConsumer"; readonly consumer: QueueConsumerConfig }
+  | { readonly _tag: "QueueEnqueue"; readonly queueName: string; readonly items: ReadonlyArray<WireQueueItem> }
   | {
     readonly _tag: "InspectDo"
     readonly bindingName: string
@@ -100,6 +104,8 @@ export interface NodeRouterHandlers {
   readonly handleSyncRoute?: (route: RouteEntry) => void
   readonly handleDeleteRoute?: (id: string) => void
   readonly handleSyncSchedules?: (scriptName: string, crons: ReadonlyArray<string>) => void
+  readonly handleSyncQueueConsumer?: (consumer: QueueConsumerConfig) => void
+  readonly handleQueueEnqueue?: (queueName: string, items: ReadonlyArray<WireQueueItem>) => void
   readonly handleLocalInspect?: (
     bindingName: string,
     objectIdHex: string,
@@ -191,6 +197,18 @@ export const NodeRouterDef = GenServer.define<
       case "SyncSchedules":
         if (handlers.handleSyncSchedules) {
           handlers.handleSyncSchedules(msg.scriptName, msg.crons)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "SyncQueueConsumer":
+        if (handlers.handleSyncQueueConsumer) {
+          handlers.handleSyncQueueConsumer(msg.consumer)
+        }
+        return Effect.succeed(GenServer.reply({ ok: true }, handlers))
+
+      case "QueueEnqueue":
+        if (handlers.handleQueueEnqueue) {
+          handlers.handleQueueEnqueue(msg.queueName, msg.items)
         }
         return Effect.succeed(GenServer.reply({ ok: true }, handlers))
 

@@ -25,6 +25,8 @@ export interface ExtraBindingSpec {
     | "r2_bucket"
     | "hyperdrive"
     | "assets"
+    | "d1"
+    | "queue"
   readonly name: string
   readonly limit?: number
   readonly period?: number
@@ -33,6 +35,8 @@ export interface ExtraBindingSpec {
   readonly namespaceId?: string
   readonly bucketName?: string
   readonly hyperdriveId?: string
+  readonly databaseId?: string
+  readonly queueName?: string
 }
 
 export interface DeployedScriptRecord {
@@ -48,6 +52,7 @@ export interface DeployedScriptRecord {
     ctx: any
   ) => Promise<void> | void
   readonly tailHandler?: (events: ReadonlyArray<any>, env: any, ctx: any) => Promise<void> | void
+  readonly queueHandler?: (batch: any, env: any, ctx: any) => Promise<void> | void
   readonly tailConsumers: ReadonlyArray<string>
   readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
   readonly extraBindings: ReadonlyArray<ExtraBindingSpec>
@@ -82,6 +87,29 @@ export interface WranglerDeployCallbacks {
   ) => Promise<void>
   readonly onKvGet?: (namespaceId: string, key: string) => Promise<string | null>
   readonly onKvDelete?: (namespaceId: string, key: string) => Promise<void>
+  readonly onD1Query?: (
+    databaseId: string,
+    sql: string,
+    params?: ReadonlyArray<unknown>
+  ) => Promise<{ readonly results: ReadonlyArray<unknown>; readonly success: true; readonly meta: Record<string, unknown> }>
+  readonly onQueueConsumerPut?: (consumer: {
+    readonly queueName: string
+    readonly scriptName: string
+    readonly maxBatchSize?: number
+    readonly maxBatchTimeoutSec?: number
+    readonly maxRetries?: number
+    readonly retryDelaySec?: number
+    readonly deadLetterQueue?: string
+  }) => Promise<void>
+  readonly listQueueConsumers?: () => ReadonlyArray<{
+    readonly queueName: string
+    readonly scriptName: string
+    readonly maxBatchSize?: number
+    readonly maxBatchTimeoutSec?: number
+    readonly maxRetries?: number
+    readonly retryDelaySec?: number
+    readonly deadLetterQueue?: string
+  }>
   readonly listVersions?: (scriptName: string) => ReadonlyArray<{
     readonly version: number
     readonly deploymentId: string
@@ -467,6 +495,18 @@ const compileAndLoadUploadedWorker = async (options: {
         type: "assets",
         name: b.name
       })
+    } else if (b.type === "d1" && b.name) {
+      extraBindings.push({
+        type: "d1",
+        name: b.name,
+        databaseId: String(b.id ?? b.database_id ?? b.name)
+      })
+    } else if (b.type === "queue" && b.name) {
+      extraBindings.push({
+        type: "queue",
+        name: b.name,
+        queueName: String(b.queue_name ?? b.queue ?? b.name)
+      })
     } else if (b.type === "secret_text" && b.name && typeof b.text === "string") {
       vars[b.name] = b.text
     }
@@ -504,6 +544,19 @@ const compileAndLoadUploadedWorker = async (options: {
         }
       : undefined
 
+  const queueHandler =
+    typeof rawDefault.queue === "function"
+      ? async (batch: any, env: any, ctx: any) => {
+          const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+          ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+          try {
+            return await rawDefault.queue(batch, env, ctx)
+          } finally {
+            ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+          }
+        }
+      : undefined
+
   return {
     scriptName: options.scriptName,
     version: options.version,
@@ -513,6 +566,7 @@ const compileAndLoadUploadedWorker = async (options: {
     worker,
     scheduledHandler,
     tailHandler,
+    queueHandler,
     tailConsumers,
     durableObjects,
     extraBindings,
@@ -636,6 +690,132 @@ export const handleWranglerApiRequest = async (
     }
     if (method === "DELETE" && callbacks.onKvDelete) {
       await callbacks.onKvDelete(nsId, key)
+      return ok({})
+    }
+  }
+
+  // Cloudflare D1 REST API (`wrangler d1 create | list | execute --remote`)
+  if (/^\/accounts\/[^/]+\/d1\/database$/.test(normalized)) {
+    if (method === "GET") {
+      return ok([])
+    }
+    if (method === "POST") {
+      const parsed = body ? JSON.parse(body.toString("utf8")) : {}
+      const name = String(parsed.name || "default")
+      const uuid = String(parsed.uuid || name)
+      return ok({ uuid, name, created_at: new Date().toISOString(), version: "production", num_tables: 0, file_size: 0 })
+    }
+  }
+  const d1InfoMatch = normalized.match(/^\/accounts\/[^/]+\/d1\/database\/([^/]+)$/)
+  if (d1InfoMatch && method === "GET") {
+    const dbId = decodeURIComponent(d1InfoMatch[1])
+    return ok({ uuid: dbId, name: dbId, created_at: new Date().toISOString(), version: "production" })
+  }
+  const d1QueryMatch = normalized.match(/^\/accounts\/[^/]+\/d1\/database\/([^/]+)\/(query|raw)$/)
+  if (d1QueryMatch && method === "POST" && callbacks.onD1Query) {
+    const dbId = decodeURIComponent(d1QueryMatch[1])
+    const parsed = body && body.length > 0 ? JSON.parse(body.toString("utf8")) : {}
+    const sql = String(parsed.sql || "")
+    const params = Array.isArray(parsed.params) ? parsed.params : []
+    try {
+      const res = await callbacks.onD1Query(dbId, sql, params)
+      return ok([res])
+    } catch (err: any) {
+      return errResp(400, 7500, err?.message || String(err))
+    }
+  }
+
+  // Cloudflare Queues REST API (`wrangler queues create | list` & `wrangler deploy` consumer registration!)
+  if (/^\/accounts\/[^/]+\/queues$/.test(normalized)) {
+    if (method === "GET") {
+      const consumers = callbacks.listQueueConsumers ? callbacks.listQueueConsumers() : []
+      const qsParams = new URLSearchParams(rawQuery)
+      const requestedNames = qsParams.getAll("name").filter(Boolean)
+      const names = new Set<string>([...consumers.map((c) => c.queueName), ...requestedNames])
+      return ok(
+        [...names].map((qName) => ({
+          queue_id: qName,
+          queue_name: qName,
+          created_on: new Date().toISOString(),
+          producers: [],
+          consumers: consumers
+            .filter((c) => c.queueName === qName)
+            .map((c) => ({
+              consumer_id: `${c.queueName}:${c.scriptName}`,
+              script: c.scriptName,
+              type: "worker",
+              settings: {
+                batch_size: c.maxBatchSize ?? 10,
+                max_retries: c.maxRetries ?? 3,
+                max_wait_time_ms: (c.maxBatchTimeoutSec ?? 5) * 1000,
+                retry_delay: c.retryDelaySec ?? 0
+              },
+              dead_letter_queue: c.deadLetterQueue
+            }))
+        }))
+      )
+    }
+    if (method === "POST") {
+      const parsed = body ? JSON.parse(body.toString("utf8")) : {}
+      const qName = String(parsed.queue_name || "default")
+      return ok({ queue_id: qName, queue_name: qName, created_on: new Date().toISOString() })
+    }
+  }
+  const queueGetMatch = normalized.match(/^\/accounts\/[^/]+\/queues\/([^/]+)$/)
+  if (queueGetMatch) {
+    const qId = decodeURIComponent(queueGetMatch[1])
+    if (method === "GET") {
+      return ok({ queue_id: qId, queue_name: qId, created_on: new Date().toISOString(), producers: [], consumers: [] })
+    }
+    if (method === "DELETE") {
+      return ok({})
+    }
+  }
+  const queueConsumerMatch = normalized.match(/^\/accounts\/[^/]+\/queues\/([^/]+)\/consumers(?:\/([^/]+))?$/)
+  if (queueConsumerMatch) {
+    const queueName = decodeURIComponent(queueConsumerMatch[1])
+    if (method === "GET") {
+      const consumers = (callbacks.listQueueConsumers ? callbacks.listQueueConsumers() : []).filter(
+        (c) => c.queueName === queueName
+      )
+      return ok(
+        consumers.map((c) => ({
+          consumer_id: `${c.queueName}:${c.scriptName}`,
+          script: c.scriptName,
+          type: "worker",
+          settings: {
+            batch_size: c.maxBatchSize ?? 10,
+            max_retries: c.maxRetries ?? 3,
+            max_wait_time_ms: (c.maxBatchTimeoutSec ?? 5) * 1000,
+            retry_delay: c.retryDelaySec ?? 0
+          },
+          dead_letter_queue: c.deadLetterQueue
+        }))
+      )
+    }
+    if ((method === "POST" || method === "PUT") && body && callbacks.onQueueConsumerPut) {
+      const parsed = JSON.parse(body.toString("utf8"))
+      const scriptName = String(parsed.script_name || parsed.script || "")
+      const settings = parsed.settings || {}
+      await callbacks.onQueueConsumerPut({
+        queueName,
+        scriptName,
+        maxBatchSize: settings.batch_size !== undefined ? Number(settings.batch_size) : undefined,
+        maxBatchTimeoutSec:
+          settings.max_wait_time_ms !== undefined ? Number(settings.max_wait_time_ms) / 1000 : undefined,
+        maxRetries: settings.max_retries !== undefined ? Number(settings.max_retries) : undefined,
+        retryDelaySec: settings.retry_delay !== undefined ? Number(settings.retry_delay) : undefined,
+        deadLetterQueue: parsed.dead_letter_queue ? String(parsed.dead_letter_queue) : undefined
+      })
+      return ok({
+        consumer_id: `${queueName}:${scriptName}`,
+        script: scriptName,
+        type: "worker",
+        settings,
+        dead_letter_queue: parsed.dead_letter_queue
+      })
+    }
+    if (method === "DELETE") {
       return ok({})
     }
   }

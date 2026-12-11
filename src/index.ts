@@ -35,4 +35,22 @@ export {
   BeamflareWebSocketPair,
   installCloudflareGlobals
 } from "./ws/WebSocketPair"
+export {
+  createD1DatabaseBinding,
+  type D1Database,
+  type D1DatabaseSession,
+  type D1ExecResult,
+  type D1Meta,
+  type D1PreparedStatement,
+  type D1Result
+} from "./bindings/D1Binding"
+export {
+  QueueBroker,
+  type CloudflareQueue,
+  type MessageBatch,
+  type MessageSendRequest,
+  type QueueConsumerConfig,
+  type QueueMessage,
+  type QueueStats
+} from "./bindings/QueueBinding"
 export type * from "./types"
