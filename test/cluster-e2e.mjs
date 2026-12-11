@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 
 const TSBEAM_RUNTIME_DIR =
-  process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
+  process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
 const COOKIE = "beamflare_prod_cookie"
 const PREFIX = `bf_${crypto.randomBytes(3).toString("hex")}_`
 const PORTS = [18781, 18782, 18783]
@@ -169,7 +169,7 @@ async function main() {
       const nodeDataDir = path.join(dataDir, `node-${i + 1}`)
       fs.mkdirSync(nodeDataDir, { recursive: true })
       const child = spawn(
-        "tsbeam",
+        process.env.SUNBEAM_BIN || "sunbeam",
         ["run", "--name", nodeName, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
         {
           cwd: process.cwd(),

@@ -10,7 +10,7 @@ import path from "node:path"
 const INFERENCE_WRANGLER =
   "/Users/sam/Desktop/inference/src/monorepo/inference/node_modules/.bin/wrangler"
 const TSBEAM_RUNTIME_DIR =
-  process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
+  process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
 const PORTS = [18861, 18862]
 const PREFIX = `bftrka_${crypto.randomBytes(3).toString("hex")}_`
 const COOKIE = "beamflare_tracka_cookie"

@@ -541,7 +541,7 @@ declare module "tsbeam/hot_reload" {
   export default HotReload;
 }
 
-declare module "tsbeam" {
+declare module "sunbeam" {
   export {
     GenServer,
     type Pid,

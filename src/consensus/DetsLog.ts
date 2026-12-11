@@ -4,7 +4,7 @@ import path from "node:path"
 import * as dets from "otp:dets"
 // @ts-expect-error — tsbeam OTP interop helper
 import * as interop from "otp:interop"
-import { ETS as RawETS, type EtsTable as RawEtsTable } from "tsbeam"
+import { ETS as RawETS, type EtsTable as RawEtsTable } from "sunbeam"
 
 export interface QuePaxaLogEntry {
   readonly slot: number

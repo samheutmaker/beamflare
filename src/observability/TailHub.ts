@@ -1,5 +1,5 @@
 import crypto from "node:crypto"
-import { Cluster as RawCluster, Process as RawProcess } from "tsbeam"
+import { Cluster as RawCluster, Process as RawProcess } from "sunbeam"
 
 export const TAIL_PG_GROUP = "beamflare.tail.events"
 

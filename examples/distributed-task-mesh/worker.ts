@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers"
-import { Cluster } from "tsbeam"
+import { Cluster } from "sunbeam"
 import type { DurableObjectNamespace, DurableObjectState, WorkerHandler } from "../../src/types"
 
 export interface MeshEnv {

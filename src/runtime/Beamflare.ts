@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { Context, Effect, Layer, type Scope } from "effect"
 import { BeamRuntime, Cluster, DynamicSupervisor, ETS, GenServer } from "@tsbeam/effect"
-import { HotReload as RawHotReload } from "tsbeam"
+import { HotReload as RawHotReload } from "sunbeam"
 import {
   OTEL_GLOBAL_SYM,
   wrapWorkerWithIsolatedOtel,

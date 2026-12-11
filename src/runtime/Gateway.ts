@@ -173,9 +173,65 @@ const sendHttp = (
   socket.end(body.length > 0 ? Buffer.concat([head, body]) : head)
 }
 
+interface EdgeCacheEntry {
+  readonly status: number
+  readonly statusText: string
+  readonly headersRaw: string
+  readonly body: Buffer
+  readonly varyHeaders: ReadonlyArray<string>
+  readonly varyValues: string
+  readonly storedAt: number
+  readonly freshUntil: number
+  readonly staleUntil: number
+  readonly workerRef: unknown
+}
+
+const parsePublicCachePolicy = (
+  ccHeader: string | null
+): { readonly maxAgeMs: number; readonly swrMs: number } | null => {
+  if (!ccHeader) return null
+  const lower = ccHeader.toLowerCase()
+  if (
+    lower.includes("private") ||
+    lower.includes("no-store") ||
+    lower.includes("no-cache")
+  ) {
+    return null
+  }
+  if (!lower.includes("public") && !lower.includes("s-maxage")) {
+    return null
+  }
+  const sMax = lower.match(/s-maxage=(\d+)/)
+  const maxAge = lower.match(/(?:^|[,\s])max-age=(\d+)/)
+  const sec = Number(sMax?.[1] ?? maxAge?.[1] ?? 0)
+  if (!Number.isFinite(sec) || sec <= 0) return null
+  const swr = lower.match(/stale-while-revalidate=(\d+)/)
+  const swrSec = Number(swr?.[1] ?? 0)
+  return {
+    maxAgeMs: sec * 1000,
+    swrMs: Number.isFinite(swrSec) && swrSec > 0 ? swrSec * 1000 : 0
+  }
+}
+
 export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
   new Promise((resolve, reject) => {
     const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+    const edgeCache = new Map<string, EdgeCacheEntry>()
+    const EDGE_CACHE_MAX_ENTRIES = 256
+    const EDGE_CACHE_MAX_BODY = 2 * 1024 * 1024
+
+    const computeVaryValues = (reqHeaders: Record<string, string>, varyNames: ReadonlyArray<string>): string =>
+      varyNames.map((n) => `${n}=${(reqHeaders[n] || "").trim().toLowerCase()}`).join("|")
+
+    const putEdgeCache = (key: string, entry: EdgeCacheEntry): void => {
+      if (entry.body.length > EDGE_CACHE_MAX_BODY) return
+      if (edgeCache.size >= EDGE_CACHE_MAX_ENTRIES && !edgeCache.has(key)) {
+        const oldest = edgeCache.keys().next().value
+        if (oldest !== undefined) edgeCache.delete(oldest)
+      }
+      edgeCache.delete(key)
+      edgeCache.set(key, entry)
+    }
 
     const server = net.createServer((socket: net.Socket) => {
       let chunks: Array<Buffer> = []
@@ -627,6 +683,44 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           }
 
           const effectiveUrl = `http://${hostHeader}${effectivePath}`
+          const isCacheEligibleReq =
+            (parsed.method === "GET" || parsed.method === "HEAD") &&
+            !parsed.headers["authorization"] &&
+            !parsed.headers["cookie"] &&
+            !(parsed.headers["cache-control"] || "").toLowerCase().includes("no-cache") &&
+            !(parsed.headers["cache-control"] || "").toLowerCase().includes("no-store")
+          const edgeCacheKey = `${active.scriptName || "default"}|${hostHeader.toLowerCase()}|${effectivePath}`
+
+          if (isCacheEligibleReq) {
+            const hit = edgeCache.get(edgeCacheKey)
+            if (hit && hit.workerRef === active.worker) {
+              const now = Date.now()
+              const varyMatches =
+                hit.varyHeaders.length === 0 ||
+                computeVaryValues(parsed.headers, hit.varyHeaders) === hit.varyValues
+              if (varyMatches && now < hit.freshUntil) {
+                const ageSec = Math.max(0, Math.floor((now - hit.storedAt) / 1000))
+                const bodyOut = parsed.method === "HEAD" ? Buffer.alloc(0) : hit.body
+                const headOut =
+                  `HTTP/1.1 ${hit.status} ${hit.statusText}\r\n` +
+                  hit.headersRaw +
+                  `CF-Cache-Status: HIT\r\n` +
+                  `Age: ${ageSec}\r\n` +
+                  `Content-Length: ${hit.body.length}\r\n` +
+                  (parsed.keepAlive ? `Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n` : `Connection: close\r\n\r\n`)
+                const wire = bodyOut.length > 0 ? Buffer.concat([Buffer.from(headOut, "utf8"), bodyOut]) : Buffer.from(headOut, "utf8")
+                if (!socket.destroyed) {
+                  if (parsed.keepAlive) socket.write(wire)
+                  else {
+                    socket.end(wire)
+                    upgraded = true
+                  }
+                }
+                return
+              }
+            }
+          }
+
           const reqHeaders = new Headers()
           for (const [k, v] of parsed.headerEntries) {
             reqHeaders.append(k, v)
@@ -756,13 +850,12 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             return
           }
 
-          // Case 3: Streaming HTTP / SSE Response (`ReadableStream` -> Transfer-Encoding: chunked)
-          const streamBody =
-            (response as any).__beamflareStream ??
-            (response.body && typeof (response.body as any).getReader === "function" ? response.body : null)
+          // Case 3: Streaming HTTP / SSE Response (`new Response(readableStream)` -> Transfer-Encoding: chunked)
+          const streamBody = (response as any).__beamflareStream ?? null
           if (streamBody) {
             const status = response.status || 200
             const statusText = response.statusText || STATUS_TEXTS[status] || "OK"
+            let rawCacheHeaders = ""
             let headOut = `HTTP/1.1 ${status} ${statusText}\r\n`
             response.headers.forEach((v, k) => {
               const lower = k.toLowerCase()
@@ -774,7 +867,9 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
               ) {
                 return
               }
-              headOut += `${k}: ${v}\r\n`
+              const line = `${k}: ${v}\r\n`
+              headOut += line
+              rawCacheHeaders += line
             })
             const streamSetCookies: ReadonlyArray<string> =
               typeof (response.headers as any).getSetCookie === "function"
@@ -785,6 +880,11 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             for (const sc of streamSetCookies) {
               headOut += `Set-Cookie: ${sc}\r\n`
             }
+            const cachePolicy =
+              isCacheEligibleReq && status === 200 && streamSetCookies.length === 0
+                ? parsePublicCachePolicy(response.headers.get("cache-control"))
+                : null
+            if (cachePolicy) headOut += `CF-Cache-Status: MISS\r\n`
             headOut += `Transfer-Encoding: chunked\r\n`
             headOut += parsed.keepAlive
               ? `Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n`
@@ -795,6 +895,8 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
 
             const reader = streamBody.getReader()
             activeStreamReader = reader
+            const capturedChunks: Array<Buffer> | null = cachePolicy ? [] : null
+            let capturedBytes = 0
             try {
               while (!socket.destroyed) {
                 const { done, value } = await reader.read()
@@ -808,6 +910,10 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
                       ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
                       : Buffer.from(value)
                   if (chunkBuf.length > 0) {
+                    if (capturedChunks && capturedBytes + chunkBuf.length <= EDGE_CACHE_MAX_BODY) {
+                      capturedChunks.push(chunkBuf)
+                      capturedBytes += chunkBuf.length
+                    }
                     const frame = Buffer.concat([
                       Buffer.from(`${chunkBuf.length.toString(16)}\r\n`, "ascii"),
                       chunkBuf,
@@ -823,6 +929,28 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
                 } else {
                   socket.end(Buffer.from("0\r\n\r\n", "ascii"))
                   upgraded = true
+                }
+                if (cachePolicy && capturedChunks && capturedBytes > 0 && capturedBytes <= EDGE_CACHE_MAX_BODY) {
+                  const varyRaw = response.headers.get("vary") || ""
+                  const varyHeaders = varyRaw
+                    .split(",")
+                    .map((s) => s.trim().toLowerCase())
+                    .filter((s) => s && s !== "*")
+                  if (!varyRaw.includes("*")) {
+                    const now = Date.now()
+                    putEdgeCache(edgeCacheKey, {
+                      status,
+                      statusText,
+                      headersRaw: rawCacheHeaders,
+                      body: Buffer.concat(capturedChunks),
+                      varyHeaders,
+                      varyValues: computeVaryValues(parsed.headers, varyHeaders),
+                      storedAt: now,
+                      freshUntil: now + cachePolicy.maxAgeMs,
+                      staleUntil: now + cachePolicy.maxAgeMs + cachePolicy.swrMs,
+                      workerRef: active.worker
+                    })
+                  }
                 }
               }
             } finally {
@@ -841,6 +969,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           const status = response.status || 200
           const statusText = response.statusText || STATUS_TEXTS[status] || "OK"
           let headOut = `HTTP/1.1 ${status} ${statusText}\r\n`
+          let rawCacheHeaders = ""
           let hasContentLength = false
           response.headers.forEach((v, k) => {
             const lower = k.toLowerCase()
@@ -853,7 +982,9 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
               return
             }
             if (lower === "content-length") hasContentLength = true
-            headOut += `${k}: ${v}\r\n`
+            const line = `${k}: ${v}\r\n`
+            headOut += line
+            if (lower !== "content-length") rawCacheHeaders += line
           })
           const stdSetCookies: ReadonlyArray<string> =
             typeof (response.headers as any).getSetCookie === "function"
@@ -863,6 +994,33 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
               : []
           for (const sc of stdSetCookies) {
             headOut += `Set-Cookie: ${sc}\r\n`
+          }
+          const stdCachePolicy =
+            isCacheEligibleReq && status === 200 && stdSetCookies.length === 0
+              ? parsePublicCachePolicy(response.headers.get("cache-control"))
+              : null
+          if (stdCachePolicy) {
+            headOut += `CF-Cache-Status: MISS\r\n`
+            const varyRaw = response.headers.get("vary") || ""
+            const varyHeaders = varyRaw
+              .split(",")
+              .map((s) => s.trim().toLowerCase())
+              .filter((s) => s && s !== "*")
+            if (!varyRaw.includes("*")) {
+              const now = Date.now()
+              putEdgeCache(edgeCacheKey, {
+                status,
+                statusText,
+                headersRaw: rawCacheHeaders,
+                body: resBody,
+                varyHeaders,
+                varyValues: computeVaryValues(parsed.headers, varyHeaders),
+                storedAt: now,
+                freshUntil: now + stdCachePolicy.maxAgeMs,
+                staleUntil: now + stdCachePolicy.maxAgeMs + stdCachePolicy.swrMs,
+                workerRef: active.worker
+              })
+            }
           }
           if (!hasContentLength) {
             headOut += `Content-Length: ${resBody.length}\r\n`

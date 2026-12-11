@@ -1,7 +1,7 @@
 import crypto from "node:crypto"
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
-import { Cluster as RawCluster, GenServer as RawGenServer, Process as RawProcess } from "tsbeam"
+import { Cluster as RawCluster, GenServer as RawGenServer, Process as RawProcess } from "sunbeam"
 import { DetsLog, type QuePaxaLogEntry, type StorageOp } from "./DetsLog"
 
 export const QUEPAXA_RECORDER_NAME = "beamflare_quepaxa_recorder"

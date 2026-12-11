@@ -3,7 +3,7 @@ import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { HotReload as RawHotReload } from "tsbeam"
+import { HotReload as RawHotReload } from "sunbeam"
 import type { AssetsStore, AssetsSyncPayload } from "../bindings/AssetsStore"
 import type { RouteEntry } from "../routing/RouteTable"
 import type { DurableObjectBindingConfig, WorkerHandler } from "../types"
@@ -320,7 +320,7 @@ const compileAndLoadUploadedWorker = async (options: {
   )
 
   // Compile uploaded ES module bundle -> genuine OTP 29 .beam bytecode via `tsbeam build`!
-  execFileSync("tsbeam", ["build", versionedEntryPath, "-o", beamDir], {
+  execFileSync(process.env.SUNBEAM_BIN || "sunbeam", ["build", versionedEntryPath, "-o", beamDir], {
     env: process.env,
     stdio: "pipe"
   })

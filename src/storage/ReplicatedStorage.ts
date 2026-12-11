@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite"
-import { ETS as RawETS, type EtsTable as RawEtsTable } from "tsbeam"
+import { ETS as RawETS, type EtsTable as RawEtsTable } from "sunbeam"
 import type { QuePaxaEngine } from "../consensus/QuePaxa"
 import type { QuePaxaLogEntry, StorageOp } from "../consensus/DetsLog"
 import type {

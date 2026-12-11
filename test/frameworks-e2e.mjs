@@ -8,7 +8,7 @@ import path from "node:path"
 import { createRequire } from "node:module"
 
 const TSBEAM_RUNTIME_DIR =
-  process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
+  process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
 const PORTS = [18891, 18892]
 const PREFIX = `bffw_${crypto.randomBytes(3).toString("hex")}_`
 const COOKIE = "beamflare_fw_cookie"
@@ -592,7 +592,7 @@ async function main() {
       const nodeDir = path.join(rootDir, `node-${i + 1}`)
       fs.mkdirSync(nodeDir, { recursive: true })
       const child = spawn(
-        "tsbeam",
+        process.env.SUNBEAM_BIN || "sunbeam",
         ["run", "--name", `${PREFIX}${i + 1}@127.0.0.1`, "--cookie", COOKIE, "src/server.ts"],
         {
           cwd: process.cwd(),

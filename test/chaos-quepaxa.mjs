@@ -6,7 +6,7 @@ import os from "node:os"
 import path from "node:path"
 
 const TSBEAM_RUNTIME_DIR =
-  process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
+  process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
 const PORTS = [18811, 18812, 18813]
 const PREFIX = `bfc_${crypto.randomBytes(3).toString("hex")}_`
 const COOKIE = "beamflare_chaos_cookie"

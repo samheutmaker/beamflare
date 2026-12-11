@@ -204,7 +204,7 @@ async function cmdDev(flags) {
   const scriptName = readWorkerName(workerDir, envName)
   const baseUrl = `http://${host}:${port}`
   const runtimeDir =
-    process.env.TSBEAM_RUNTIME_DIR ||
+    process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR ||
     (fs.existsSync(path.resolve(BEAMFLARE_ROOT, "../tsbeam/runtime"))
       ? path.resolve(BEAMFLARE_ROOT, "../tsbeam/runtime")
       : undefined)
@@ -215,11 +215,11 @@ async function cmdDev(flags) {
   console.log(`[beamflare dev] worker dir : ${workerDir}`)
   console.log(`[beamflare dev] data dir   : ${dataDir}`)
 
-  const serverChild = spawn("tsbeam", ["run", "src/server.ts"], {
+  const serverChild = spawn(process.env.SUNBEAM_BIN || "sunbeam", ["run", "src/server.ts"], {
     cwd: BEAMFLARE_ROOT,
     env: {
       ...process.env,
-      ...(runtimeDir ? { TSBEAM_RUNTIME_DIR: runtimeDir } : {}),
+      ...(runtimeDir ? { SUNBEAM_RUNTIME_DIR: runtimeDir } : {}),
       PORT: String(port),
       HOST: host,
       DATA_DIR: dataDir,

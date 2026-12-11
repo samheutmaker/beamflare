@@ -8,7 +8,7 @@ import path from "node:path"
 
 const INFERENCE_APPS = "/Users/sam/Desktop/inference/src/monorepo/inference/apps"
 const TSBEAM_RUNTIME_DIR =
-  process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
+  process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
 const PORTS = [18851, 18852, 18853]
 const PREFIX = `bfprod_${crypto.randomBytes(3).toString("hex")}_`
 const COOKIE = "beamflare_prod_e2e"

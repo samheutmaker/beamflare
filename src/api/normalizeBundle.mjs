@@ -713,13 +713,7 @@ function passNormalizeRegexCharClasses(src, fileName) {
 }
 
 export function normalizeBundleSource(src, fileName = "index.js") {
-  let out = passNormalizeRegexCharClasses(src, fileName)
-  out = passPreserveFunctionToString(out, fileName)
-  out = passSplitSuperComma(out, fileName)
-  out = passStaticSelfRefToThis(out, fileName)
-  out = passNamedClassExpressions(out, fileName)
-  out = passNamedFunctionExpressions(out, fileName)
-  out = passChunkLargeArrayLiterals(out, fileName)
+  let out = passPreserveFunctionToString(src, fileName)
   out = passSplitLargeModule(out, fileName)
   return out
 }

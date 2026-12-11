@@ -8,7 +8,7 @@ import path from "node:path"
 const INFERENCE_WRANGLER =
   "/Users/sam/Desktop/inference/src/monorepo/inference/node_modules/.bin/wrangler"
 const TSBEAM_RUNTIME_DIR =
-  process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
+  process.env.SUNBEAM_RUNTIME_DIR || process.env.TSBEAM_RUNTIME_DIR || path.resolve(process.cwd(), "../tsbeam/runtime")
 const PORTS = [18871, 18872]
 const DEV_PORT = 18875
 const PREFIX = `bftrkb_${crypto.randomBytes(3).toString("hex")}_`
