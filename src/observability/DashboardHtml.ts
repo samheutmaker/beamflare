@@ -312,6 +312,26 @@ export const DASHBOARD_HTML = `<!doctype html>
       </div>
     </section>
 
+    <section class="card" id="lb-card" style="display:none">
+      <div class="section-title">
+        <span>Edge Load Balancer Pool (<code>beamflare lb</code>)</span>
+        <span id="lb-health-pill" class="pill">—</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Backend</th>
+            <th>BEAM Node</th>
+            <th>Status</th>
+            <th>Health Latency</th>
+            <th>Requests Served</th>
+            <th>Failures</th>
+          </tr>
+        </thead>
+        <tbody id="lb-tbody"></tbody>
+      </table>
+    </section>
+
     <section class="card">
       <div class="section-title">
         <span>Distributed Erlang BEAM Nodes</span>
@@ -686,7 +706,32 @@ export const DASHBOARD_HTML = `<!doctype html>
       ).join("");
     }
 
+    async function fetchLbPool() {
+      try {
+        const r = await fetch("/__beamflare/lb");
+        if (!r.ok) return;
+        const lb = await r.json();
+        if (!lb || !Array.isArray(lb.backends)) return;
+        const card = document.getElementById("lb-card");
+        card.style.display = "block";
+        const pill = document.getElementById("lb-health-pill");
+        pill.textContent = lb.healthyCount + "/" + lb.totalCount + " healthy";
+        pill.style.color = lb.healthyCount === lb.totalCount ? "var(--green)" : "var(--amber)";
+        document.getElementById("lb-tbody").innerHTML = lb.backends.map((b) =>
+          "<tr>" +
+            "<td class=\"mono\">" + esc(b.label) + "</td>" +
+            "<td class=\"mono\">" + esc(b.node || b.url) + "</td>" +
+            "<td><span class=\"badge " + (b.healthy ? "b-quepaxa" : "b-hop") + "\">" + (b.healthy ? "HEALTHY" : "DOWN") + "</span></td>" +
+            "<td class=\"mono\">" + (b.lastLatencyMs != null ? b.lastLatencyMs + " ms" : "—") + "</td>" +
+            "<td class=\"mono\">" + (b.requestsServed || 0) + "</td>" +
+            "<td class=\"mono\">" + (b.failures || 0) + "</td>" +
+          "</tr>"
+        ).join("");
+      } catch {}
+    }
+
     async function fetchSnapshot() {
+      void fetchLbPool();
       try {
         const r = await fetch("/__beamflare/cluster");
         if (r.ok) {

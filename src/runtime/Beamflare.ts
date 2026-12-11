@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { Context, Effect, Layer, type Scope } from "effect"
 import { BeamRuntime, Cluster, DynamicSupervisor, ETS, GenServer } from "@tsbeam/effect"
-import { HotReload as RawHotReload } from "sunbeam"
+import { GenServer as RawGenServer, HotReload as RawHotReload } from "sunbeam"
 import {
   OTEL_GLOBAL_SYM,
   wrapWorkerWithIsolatedOtel,
@@ -227,8 +227,7 @@ export const start = (
       const key = `${bindingName}:${id.toString()}`
       const existing = localActors.raw.get(key)
       if (existing !== undefined) {
-        const alive = await Effect.runPromise(GenServer.whereis(existing))
-        if (alive._tag === "Some") {
+        if (RawGenServer.whereis(existing) !== undefined) {
           return existing
         }
         localActors.raw.delete(key)
@@ -300,19 +299,23 @@ export const start = (
       }
     }
 
+    const callActorDirect = <T>(actorName: string, msg: DoActorCall): T => {
+      const raw: any = RawGenServer.call(actorName, msg, 30000)
+      if (raw && typeof raw === "object" && "__tsbeam_effect_exit" in raw) {
+        if (raw.__tsbeam_effect_exit === "ok") return raw.value as T
+        const errVal = raw.error
+        throw errVal instanceof Error ? errVal : new Error(String(errVal?.message ?? errVal))
+      }
+      return raw as T
+    }
+
     const fetchLocal = async (
       bindingName: string,
       id: DurableObjectId,
       request: Request
     ): Promise<Response> => {
       const actorName = await getOrSpawnLocalActor(bindingName, id)
-      return await Effect.runPromise(
-        GenServer.call<Response, DoActorCall, Error>(
-          actorName,
-          { _tag: "Fetch", req: request },
-          { timeout: "30 seconds" }
-        )
-      )
+      return callActorDirect<Response>(actorName, { _tag: "Fetch", req: request })
     }
 
     const fetchLocalSerialized = async (
@@ -323,13 +326,7 @@ export const start = (
     ): Promise<SerializedResponse> => {
       const id = new BeamflareDurableObjectId(objectIdHex, objectName)
       const actorName = await getOrSpawnLocalActor(bindingName, id)
-      return await Effect.runPromise(
-        GenServer.call<SerializedResponse, DoActorCall, Error>(
-          actorName,
-          { _tag: "FetchSerialized", req },
-          { timeout: "30 seconds" }
-        )
-      )
+      return callActorDirect<SerializedResponse>(actorName, { _tag: "FetchSerialized", req })
     }
 
     const rpcLocal = async (
@@ -339,13 +336,7 @@ export const start = (
       args: ReadonlyArray<unknown>
     ): Promise<unknown> => {
       const actorName = await getOrSpawnLocalActor(bindingName, id)
-      return await Effect.runPromise(
-        GenServer.call<unknown, DoActorCall, Error>(
-          actorName,
-          { _tag: "Rpc", method, args },
-          { timeout: "30 seconds" }
-        )
-      )
+      return callActorDirect<unknown>(actorName, { _tag: "Rpc", method, args })
     }
 
     const getPeerEndpoint = async (nodeName: string): Promise<NodeInfo> => {
@@ -562,6 +553,14 @@ export const start = (
       persistSecretsToDisk()
     }
 
+    const readBeamFilesFromDir = (dir: string | undefined): ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }> => {
+      if (!dir || !fs.existsSync(dir)) return []
+      return fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith(".beam"))
+        .map((name) => ({ name, bytesBase64: fs.readFileSync(path.join(dir, name)).toString("base64") }))
+    }
+
     const toDeployPayload = (record: DeployedScriptRecord): RemoteDeployPayload => ({
       scriptName: record.scriptName,
       version: record.version,
@@ -569,7 +568,7 @@ export const start = (
       deploymentId: record.deploymentId,
       mainModule: record.mainModule,
       entryModAtom: record.entryModAtom,
-      beamFiles: record.beamFiles,
+      beamFiles: record.beamFiles.length > 0 ? record.beamFiles : readBeamFilesFromDir(record.beamDir),
       doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
       extraBindings: record.extraBindings,
       tailConsumers: record.tailConsumers,
@@ -823,6 +822,8 @@ export const start = (
               }
             }
           : undefined
+      // Release large in-memory base64 .beam strings once staged on disk (loaded lazily for peer sync)
+      const retainInRam = !stageBeamDir || !fs.existsSync(stageBeamDir)
       await activateDeployedRecord({
         scriptName: payload.scriptName,
         version: payload.version,
@@ -837,7 +838,7 @@ export const start = (
         extraBindings: (payload.extraBindings ?? []) as ReadonlyArray<ExtraBindingSpec>,
         vars: payload.vars,
         beamDir: stageBeamDir,
-        beamFiles: payload.beamFiles,
+        beamFiles: retainInRam ? payload.beamFiles : [],
         entryModAtom: payload.entryModAtom,
         deployedAt
       })

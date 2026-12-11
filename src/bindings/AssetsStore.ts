@@ -81,6 +81,8 @@ const matchesGlobRule = (rule: string, pathname: string): boolean => {
 
 export class AssetsStore {
   private readonly blobs = new Map<string, Buffer>()
+  private cachedBlobBytes = 0
+  private readonly maxCachedBlobBytes = 16 * 1024 * 1024
   private readonly scripts = new Map<string, ScriptAssetsBundle>()
   private readonly uploadSessions = new Map<string, PendingUploadSession>() // uploadJwt -> session
   private readonly completionSessions = new Map<string, PendingUploadSession>() // completionJwt -> session
@@ -124,14 +126,43 @@ export class AssetsStore {
     return false
   }
 
+  private cacheBlobInMemory(hash: string, buf: Buffer): void {
+    if (!this.blobsDir) {
+      // `:memory:` mode must keep all blobs in RAM
+      this.blobs.set(hash, buf)
+      return
+    }
+    if (buf.length > 2 * 1024 * 1024) return
+    const prev = this.blobs.get(hash)
+    if (prev) {
+      this.cachedBlobBytes -= prev.length
+      this.blobs.delete(hash)
+    }
+    while (this.cachedBlobBytes + buf.length > this.maxCachedBlobBytes && this.blobs.size > 0) {
+      const oldestKey = this.blobs.keys().next().value
+      if (oldestKey === undefined) break
+      const oldestBuf = this.blobs.get(oldestKey)
+      this.blobs.delete(oldestKey)
+      if (oldestBuf) this.cachedBlobBytes -= oldestBuf.length
+    }
+    this.blobs.set(hash, buf)
+    this.cachedBlobBytes += buf.length
+  }
+
   getBlob(hash: string): Buffer | undefined {
     const cached = this.blobs.get(hash)
-    if (cached) return cached
+    if (cached) {
+      if (this.blobsDir) {
+        this.blobs.delete(hash)
+        this.blobs.set(hash, cached)
+      }
+      return cached
+    }
     if (this.blobsDir) {
       const p = path.join(this.blobsDir, hash.replace(/[^a-zA-Z0-9_-]/g, "_"))
       if (fs.existsSync(p)) {
         const buf = fs.readFileSync(p)
-        this.blobs.set(hash, buf)
+        this.cacheBlobInMemory(hash, buf)
         return buf
       }
     }
@@ -139,14 +170,16 @@ export class AssetsStore {
   }
 
   putBlob(hash: string, data: Buffer): void {
-    this.blobs.set(hash, data)
     if (this.blobsDir) {
       const safe = hash.replace(/[^a-zA-Z0-9_-]/g, "_")
       const p = path.join(this.blobsDir, safe)
       if (!fs.existsSync(p)) {
         fs.writeFileSync(p, data)
       }
+      this.cacheBlobInMemory(hash, data)
+      return
     }
+    this.blobs.set(hash, data)
   }
 
   isValidUploadJwt(jwt: string): boolean {
