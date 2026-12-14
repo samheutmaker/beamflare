@@ -34,7 +34,7 @@ export const encodeFrame = (
   else if (len > 65535) headerLen += 8
   if (masked) headerLen += 4
 
-  const buf = Buffer.alloc(headerLen + len)
+  const buf = Buffer.allocUnsafe(headerLen + len)
   buf[0] = 0x80 | (opcode & 0x0f)
 
   let offset = 2
@@ -54,9 +54,15 @@ export const encodeFrame = (
 
   if (masked) {
     const mask = crypto.randomBytes(4)
+    const mask32 = mask.readUInt32BE(0)
     mask.copy(buf, offset)
     offset += 4
-    for (let i = 0; i < len; i++) {
+    let i = 0
+    const len4 = len & ~3
+    for (; i < len4; i += 4) {
+      buf.writeUInt32BE((payload.readUInt32BE(i) ^ mask32) >>> 0, offset + i)
+    }
+    for (; i < len; i++) {
       buf[offset + i] = payload[i] ^ mask[i & 3]
     }
   } else {
@@ -81,7 +87,7 @@ export class FrameDecoder {
   private buf: Buffer = Buffer.alloc(0)
 
   push(chunk: Buffer): Array<DecodedFrame> {
-    this.buf = this.buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buf, chunk])
+    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
     const frames: Array<DecodedFrame> = []
 
     while (this.buf.length >= 2) {
@@ -111,21 +117,23 @@ export class FrameDecoder {
 
       let payload: Buffer
       if (masked) {
-        const m0 = this.buf[offset]
-        const m1 = this.buf[offset + 1]
-        const m2 = this.buf[offset + 2]
-        const m3 = this.buf[offset + 3]
+        const mask32 = this.buf.readUInt32BE(offset)
         const dataStart = offset + 4
-        payload = Buffer.alloc(payloadLen)
-        for (let i = 0; i < payloadLen; i++) {
-          const m = (i & 3) === 0 ? m0 : (i & 3) === 1 ? m1 : (i & 3) === 2 ? m2 : m3
+        payload = Buffer.allocUnsafe(payloadLen)
+        let i = 0
+        const len4 = payloadLen & ~3
+        for (; i < len4; i += 4) {
+          payload.writeUInt32BE((this.buf.readUInt32BE(dataStart + i) ^ mask32) >>> 0, i)
+        }
+        for (; i < payloadLen; i++) {
+          const m = this.buf[offset + (i & 3)]
           payload[i] = this.buf[dataStart + i] ^ m
         }
       } else {
         payload = Buffer.from(this.buf.subarray(offset, totalLen))
       }
 
-      this.buf = this.buf.subarray(totalLen)
+      this.buf = totalLen === this.buf.length ? Buffer.alloc(0) : this.buf.subarray(totalLen)
       frames.push({ fin, opcode, payload })
     }
 

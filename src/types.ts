@@ -70,7 +70,11 @@ export interface DurableObjectState {
   acceptWebSocket(ws: CFWebSocket, tags?: ReadonlyArray<string>): void
   getWebSockets(tag?: string): Array<CFWebSocket>
   getTags(ws: CFWebSocket): Array<string>
-  setWebSocketAutoResponse?(pair?: { readonly request: string; readonly response: string }): void
+  setWebSocketAutoResponse?(pair?: { readonly request: string; readonly response: string } | null): void
+  getWebSocketAutoResponse?(): { readonly request: string; readonly response: string } | null
+  getWebSocketAutoResponseTimestamp?(ws: CFWebSocket): Date | null
+  setHibernatableWebSocketEventTimeout?(ms?: number | null): void
+  getHibernatableWebSocketEventTimeout?(): number | null
 }
 
 export interface DurableObjectStub {

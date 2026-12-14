@@ -16,6 +16,8 @@
     "serve": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam src/server.ts",
     "test": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/unit.ts",
     "test:spec": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/cf-spec-compat.ts",
+    "test:conformance": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/wintertc-conformance.ts",
+    "profile": "node test/profile-app.mjs",
     "test:security": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/security-edge.ts",
     "test:cluster": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/cluster-e2e.mjs",
     "test:chaos": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/chaos-quepaxa.mjs",

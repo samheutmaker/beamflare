@@ -160,15 +160,40 @@ export const createDurableObjectHost = (options: {
 
   let alarmTimer: ReturnType<typeof setTimeout> | null = null
   let gateDepth = 0
+  let inExclusive = false
   let concurrencyGate: Promise<void> = Promise.resolve()
   const activeWebSockets = new Set<BeamflareWebSocket>()
   const waitUntilPromises: Array<Promise<unknown>> = []
 
   const runExclusive = <T>(fn: () => T | Promise<T>): T | Promise<T> => {
+    const execBody = (): T | Promise<T> => {
+      inExclusive = true
+      try {
+        const res = fn()
+        if (res && typeof (res as any).then === "function") {
+          return (res as Promise<T>).then(
+            (val) => {
+              inExclusive = false
+              return val
+            },
+            (err) => {
+              inExclusive = false
+              throw err
+            }
+          )
+        }
+        inExclusive = false
+        return res
+      } catch (err) {
+        inExclusive = false
+        throw err
+      }
+    }
+
     if (gateDepth === 0) {
       gateDepth = 1
       try {
-        const res = fn()
+        const res = execBody()
         if (res && typeof (res as any).then === "function") {
           let release!: () => void
           concurrencyGate = new Promise<void>((r) => {
@@ -195,7 +220,7 @@ export const createDurableObjectHost = (options: {
       }
     }
     gateDepth++
-    const run = concurrencyGate.then(fn, fn)
+    const run = concurrencyGate.then(execBody, execBody)
     concurrencyGate = run.then(
       () => {
         gateDepth--
@@ -253,6 +278,10 @@ export const createDurableObjectHost = (options: {
     ))
     : new BeamflareSqliteStorage(dbPath, scheduleAlarmTimer)
 
+  let wsAutoResponsePair: { readonly request: string; readonly response: string } | null = null
+  const wsAutoResponseTimestamps = new WeakMap<CFWebSocket, Date>()
+  let wsEventTimeout: number | null = null
+
   const state: DurableObjectState = {
     id: options.id,
     storage,
@@ -266,11 +295,14 @@ export const createDurableObjectHost = (options: {
     },
 
     blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
-      return enqueueExclusive(async () => {
+      const runCb = async (): Promise<T> => {
         const res = await callback()
         await flushIfNeeded()
         return res
-      })
+      }
+      // Re-entrant when already inside an active exclusive DO turn (e.g. PartyServer `fetch()` -> `blockConcurrencyWhile`)
+      if (inExclusive) return runCb()
+      return enqueueExclusive(runCb)
     },
 
     acceptWebSocket(ws: CFWebSocket, tags?: ReadonlyArray<string>): void {
@@ -279,15 +311,32 @@ export const createDurableObjectHost = (options: {
       bfWs.bindHibernation(
         tags ? [...tags] : [],
         (msg) => {
+          if (wsAutoResponsePair && typeof msg === "string" && msg === wsAutoResponsePair.request) {
+            wsAutoResponseTimestamps.set(bfWs, new Date())
+            try { bfWs.send(wsAutoResponsePair.response) } catch {}
+            return
+          }
           if (typeof instance.webSocketMessage === "function") {
-            void enqueueExclusive(async () => {
-              await instance.webSocketMessage!(bfWs, msg)
-              await flushIfNeeded()
-            }).catch((err) => {
+            try {
+              const out = runExclusive(() => {
+                const res = instance.webSocketMessage!(bfWs, msg)
+                if (res && typeof (res as any).then === "function") {
+                  return (res as Promise<unknown>).then(() => flushIfNeeded())
+                }
+                return flushIfNeeded()
+              })
+              if (out && typeof (out as any).then === "function") {
+                void (out as Promise<unknown>).catch((err) => {
+                  if (typeof instance.webSocketError === "function") {
+                    void instance.webSocketError(bfWs, err)
+                  }
+                })
+              }
+            } catch (err) {
               if (typeof instance.webSocketError === "function") {
                 void instance.webSocketError(bfWs, err)
               }
-            })
+            }
           }
         },
         (code, reason, wasClean) => {
@@ -310,6 +359,26 @@ export const createDurableObjectHost = (options: {
 
     getTags(ws: CFWebSocket): Array<string> {
       return [...((ws as BeamflareWebSocket).tags ?? [])]
+    },
+
+    setWebSocketAutoResponse(pair?: { readonly request: string; readonly response: string } | null): void {
+      wsAutoResponsePair = pair ?? null
+    },
+
+    getWebSocketAutoResponse(): { readonly request: string; readonly response: string } | null {
+      return wsAutoResponsePair
+    },
+
+    getWebSocketAutoResponseTimestamp(ws: CFWebSocket): Date | null {
+      return wsAutoResponseTimestamps.get(ws) ?? null
+    },
+
+    setHibernatableWebSocketEventTimeout(ms?: number | null): void {
+      wsEventTimeout = typeof ms === "number" ? ms : null
+    },
+
+    getHibernatableWebSocketEventTimeout(): number | null {
+      return wsEventTimeout
     }
   }
 

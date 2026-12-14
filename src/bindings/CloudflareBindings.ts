@@ -564,78 +564,199 @@ export const createR2BucketBinding = (opts?: R2BucketOptions) => {
     }
   }
 
-  const toBodyObject = (obj: R2StoredObject) => ({
+  const readValueToBuffer = async (value: any): Promise<Buffer> => {
+    if (value === null || value === undefined) return Buffer.alloc(0)
+    if (typeof value === "string") return Buffer.from(value, "utf8")
+    if (Buffer.isBuffer(value)) return value
+    if (value instanceof ArrayBuffer) return Buffer.from(value)
+    if (ArrayBuffer.isView(value)) {
+      return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+    }
+    if (typeof value.getReader === "function") {
+      const reader = value.getReader()
+      const chunks: Array<Buffer> = []
+      while (true) {
+        const { done, value: chunk } = await reader.read()
+        if (done) break
+        if (chunk === undefined || chunk === null) continue
+        if (typeof chunk === "string") chunks.push(Buffer.from(chunk, "utf8"))
+        else if (Buffer.isBuffer(chunk)) chunks.push(chunk)
+        else if (chunk instanceof ArrayBuffer) chunks.push(Buffer.from(chunk))
+        else if (ArrayBuffer.isView(chunk)) {
+          chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))
+        }
+      }
+      return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+    }
+    if (typeof value.arrayBuffer === "function") {
+      return Buffer.from(await value.arrayBuffer())
+    }
+    return Buffer.from(String(value), "utf8")
+  }
+
+  const writeHttpMetadataOn = (meta: Record<string, string> | undefined, headers: Headers) => {
+    if (!meta) return
+    if (meta.contentType) headers.set("content-type", meta.contentType)
+    if (meta.contentLanguage) headers.set("content-language", meta.contentLanguage)
+    if (meta.contentDisposition) headers.set("content-disposition", meta.contentDisposition)
+    if (meta.contentEncoding) headers.set("content-encoding", meta.contentEncoding)
+    if (meta.cacheControl) headers.set("cache-control", meta.cacheControl)
+    if (meta.cacheExpiry) headers.set("expires", String(meta.cacheExpiry))
+  }
+
+  const toHeadObject = (obj: R2StoredObject) => ({
     key: obj.key,
+    version: obj.etag,
     size: obj.bytes.length,
     etag: obj.etag,
     httpEtag: `"${obj.etag}"`,
+    checksums: { toJSON: () => ({}) },
     uploaded: obj.uploaded,
     httpMetadata: obj.httpMetadata ?? {},
     customMetadata: obj.customMetadata ?? {},
-    async text() {
-      return obj.bytes.toString("utf8")
+    writeHttpMetadata(headers: Headers) {
+      writeHttpMetadataOn(obj.httpMetadata, headers)
+    }
+  })
+
+  const toBodyObject = (obj: R2StoredObject) => {
+    let bodyUsed = false
+    let cachedStream: ReadableStream<Uint8Array> | null = null
+    return {
+      ...toHeadObject(obj),
+      get bodyUsed() {
+        return bodyUsed
+      },
+      get body(): ReadableStream<Uint8Array> {
+        if (!cachedStream) {
+          const bytes = obj.bytes
+          cachedStream = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              if (bytes.length > 0) {
+                ctrl.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+              }
+              ctrl.close()
+            }
+          })
+        }
+        return cachedStream
+      },
+      text() {
+        bodyUsed = true
+        return Promise.resolve(obj.bytes.toString("utf8"))
+      },
+      json() {
+        bodyUsed = true
+        return Promise.resolve(JSON.parse(obj.bytes.toString("utf8")))
+      },
+      arrayBuffer() {
+        bodyUsed = true
+        return Promise.resolve(
+          obj.bytes.buffer.slice(obj.bytes.byteOffset, obj.bytes.byteOffset + obj.bytes.byteLength)
+        )
+      },
+      bytes() {
+        bodyUsed = true
+        return Promise.resolve(new Uint8Array(obj.bytes.buffer, obj.bytes.byteOffset, obj.bytes.byteLength))
+      },
+      blob() {
+        bodyUsed = true
+        return Promise.resolve(
+          new Blob([new Uint8Array(obj.bytes.buffer, obj.bytes.byteOffset, obj.bytes.byteLength) as any], {
+            type: obj.httpMetadata?.contentType ?? ""
+          })
+        )
+      }
+    }
+  }
+
+  const storeObject = (key: string, bytes: Buffer, options?: any): R2StoredObject => {
+    const obj: R2StoredObject = {
+      key,
+      bytes,
+      httpMetadata: options?.httpMetadata,
+      customMetadata: options?.customMetadata,
+      uploaded: new Date(),
+      etag: sha256Hex(bytes).slice(0, 32)
+    }
+    tbl.set(key, obj)
+    if (diskDir) {
+      const { binPath, metaPath } = diskKeyFile(key)
+      fs.writeFileSync(binPath, bytes)
+      fs.writeFileSync(
+        metaPath,
+        JSON.stringify({
+          key: obj.key,
+          httpMetadata: obj.httpMetadata,
+          customMetadata: obj.customMetadata,
+          uploaded: obj.uploaded.toISOString(),
+          etag: obj.etag
+        })
+      )
+    }
+    return obj
+  }
+
+  const multipartUploads = new Map<
+    string,
+    { readonly key: string; readonly options?: any; readonly parts: Map<number, { readonly bytes: Buffer; readonly etag: string }> }
+  >()
+
+  const makeMultipartHandle = (key: string, uploadId: string) => ({
+    key,
+    uploadId,
+    async uploadPart(partNumber: number, value: any) {
+      const rec = multipartUploads.get(uploadId)
+      if (!rec) throw new Error(`R2 multipart upload '${uploadId}' not found`)
+      const bytes = await readValueToBuffer(value)
+      const etag = sha256Hex(bytes).slice(0, 32)
+      rec.parts.set(partNumber, { bytes, etag })
+      return { partNumber, etag }
     },
-    async json() {
-      return JSON.parse(obj.bytes.toString("utf8"))
+    async complete(uploadedParts: ReadonlyArray<{ readonly partNumber: number; readonly etag: string }>) {
+      const rec = multipartUploads.get(uploadId)
+      if (!rec) throw new Error(`R2 multipart upload '${uploadId}' not found`)
+      const sorted = [...uploadedParts].sort((a, b) => a.partNumber - b.partNumber)
+      const bufs: Array<Buffer> = []
+      for (const p of sorted) {
+        const part = rec.parts.get(p.partNumber)
+        if (!part) throw new Error(`Missing part ${p.partNumber} for upload '${uploadId}'`)
+        bufs.push(part.bytes)
+      }
+      multipartUploads.delete(uploadId)
+      return toHeadObject(storeObject(key, Buffer.concat(bufs), rec.options))
     },
-    async arrayBuffer() {
-      return obj.bytes.buffer.slice(obj.bytes.byteOffset, obj.bytes.byteOffset + obj.bytes.byteLength)
+    async abort() {
+      multipartUploads.delete(uploadId)
     }
   })
 
   return {
-    async head(key: string) {
+    head(key: string) {
       const obj = tbl.get(key)
-      if (!obj) return null
-      return {
-        key: obj.key,
-        size: obj.bytes.length,
-        etag: obj.etag,
-        httpEtag: `"${obj.etag}"`,
-        uploaded: obj.uploaded,
-        httpMetadata: obj.httpMetadata ?? {},
-        customMetadata: obj.customMetadata ?? {}
+      return Promise.resolve(obj ? toHeadObject(obj) : null)
+    },
+    get(key: string) {
+      const obj = tbl.get(key)
+      return Promise.resolve(obj ? toBodyObject(obj) : null)
+    },
+    put(key: string, value: any, options?: any) {
+      if (value && (typeof value.getReader === "function" || typeof value.arrayBuffer === "function")) {
+        return readValueToBuffer(value).then((bytes) => toBodyObject(storeObject(key, bytes, options)))
       }
-    },
-    async get(key: string) {
-      const obj = tbl.get(key)
-      return obj ? toBodyObject(obj) : null
-    },
-    async put(key: string, value: string | ArrayBuffer | ArrayBufferView | null, options?: any) {
       const bytes =
-        value === null
+        value === null || value === undefined
           ? Buffer.alloc(0)
           : typeof value === "string"
           ? Buffer.from(value, "utf8")
+          : Buffer.isBuffer(value)
+          ? value
           : value instanceof ArrayBuffer
           ? Buffer.from(value)
           : Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-      const obj: R2StoredObject = {
-        key,
-        bytes,
-        httpMetadata: options?.httpMetadata,
-        customMetadata: options?.customMetadata,
-        uploaded: new Date(),
-        etag: sha256Hex(bytes).slice(0, 32)
-      }
-      tbl.set(key, obj)
-      if (diskDir) {
-        const { binPath, metaPath } = diskKeyFile(key)
-        fs.writeFileSync(binPath, bytes)
-        fs.writeFileSync(
-          metaPath,
-          JSON.stringify({
-            key: obj.key,
-            httpMetadata: obj.httpMetadata,
-            customMetadata: obj.customMetadata,
-            uploaded: obj.uploaded.toISOString(),
-            etag: obj.etag
-          })
-        )
-      }
-      return toBodyObject(obj)
+      return Promise.resolve(toBodyObject(storeObject(key, bytes, options)))
     },
-    async delete(keyOrKeys: string | ReadonlyArray<string>) {
+    delete(keyOrKeys: string | ReadonlyArray<string>) {
       const keys = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys as string]
       for (const k of keys) {
         tbl.delete(k)
@@ -645,20 +766,66 @@ export const createR2BucketBinding = (opts?: R2BucketOptions) => {
           try { fs.unlinkSync(metaPath) } catch {}
         }
       }
+      return Promise.resolve()
     },
-    async list(options?: { readonly prefix?: string; readonly limit?: number }) {
-      const objects: Array<any> = []
-      for (const [k, obj] of tbl.entries()) {
-        if (options?.prefix && !k.startsWith(options.prefix)) continue
-        objects.push({
+    list(options?: {
+      readonly prefix?: string
+      readonly delimiter?: string
+      readonly limit?: number
+      readonly cursor?: string
+      readonly include?: ReadonlyArray<string>
+    }) {
+      const prefix = options?.prefix ?? ""
+      const delimiter = options?.delimiter
+      const limit = options?.limit ?? 1000
+      const startIdx = options?.cursor ? Math.max(0, parseInt(options.cursor, 10) || 0) : 0
+      const includeHttp = options?.include?.includes("httpMetadata") ?? false
+      const includeCustom = options?.include?.includes("customMetadata") ?? false
+
+      const matchedKeys: Array<string> = []
+      const delimitedSet = new Set<string>()
+      for (const k of tbl.keys()) {
+        if (prefix && !k.startsWith(prefix)) continue
+        if (delimiter) {
+          const dIdx = k.indexOf(delimiter, prefix.length)
+          if (dIdx >= 0) {
+            delimitedSet.add(k.slice(0, dIdx + delimiter.length))
+            continue
+          }
+        }
+        matchedKeys.push(k)
+      }
+      matchedKeys.sort()
+      const slice = matchedKeys.slice(startIdx, startIdx + limit)
+      const objects = slice.map((k) => {
+        const obj = tbl.get(k)!
+        const item: Record<string, unknown> = {
           key: obj.key,
+          version: obj.etag,
           size: obj.bytes.length,
           etag: obj.etag,
+          httpEtag: `"${obj.etag}"`,
           uploaded: obj.uploaded
-        })
-        if (options?.limit && objects.length >= options.limit) break
-      }
-      return { objects, truncated: false, delimitedPrefixes: [] }
+        }
+        if (includeHttp) item.httpMetadata = obj.httpMetadata ?? {}
+        if (includeCustom) item.customMetadata = obj.customMetadata ?? {}
+        return item
+      })
+      const truncated = startIdx + limit < matchedKeys.length
+      return Promise.resolve({
+        objects,
+        truncated,
+        ...(truncated ? { cursor: String(startIdx + limit) } : {}),
+        delimitedPrefixes: [...delimitedSet].sort()
+      })
+    },
+    createMultipartUpload(key: string, options?: any) {
+      const uploadId = crypto.randomBytes(12).toString("hex")
+      multipartUploads.set(uploadId, { key, options, parts: new Map() })
+      return Promise.resolve(makeMultipartHandle(key, uploadId))
+    },
+    resumeMultipartUpload(key: string, uploadId: string) {
+      return makeMultipartHandle(key, uploadId)
     }
   }
 }

@@ -13,6 +13,18 @@ import {
 } from "./rfc6455"
 
 export class BeamflareWebSocket implements CFWebSocket {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSING = 2
+  static readonly CLOSED = 3
+  static readonly READY_STATE_CONNECTING = 0
+  static readonly READY_STATE_OPEN = 1
+  static readonly READY_STATE_CLOSING = 2
+  static readonly READY_STATE_CLOSED = 3
+  readonly CONNECTING = 0
+  readonly OPEN = 1
+  readonly CLOSING = 2
+  readonly CLOSED = 3
   readyState = 1 // OPEN
   /** @internal */
   peer: BeamflareWebSocket | null = null
@@ -55,6 +67,9 @@ export class BeamflareWebSocket implements CFWebSocket {
 
   /** @internal */
   attachTcpSocket(socket: net.Socket, initialBytes?: Buffer): void {
+    if (typeof (socket as any).setNoDelay === "function") {
+      try { (socket as any).setNoDelay(true) } catch {}
+    }
     const decoder = new FrameDecoder()
     const peer = this.peer!
 
@@ -118,7 +133,7 @@ export class BeamflareWebSocket implements CFWebSocket {
     }
 
     socket.on("data", (chunk: Buffer) => {
-      processChunk(Buffer.from(chunk))
+      processChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
     })
 
     socket.on("close", () => {
@@ -249,6 +264,19 @@ export const installCloudflareGlobals = (): void => {
   globalsInstalled = true
 
   ;(globalThis as any).WebSocketPair = BeamflareWebSocketPair
+  if (typeof (globalThis as any).WebSocket === "undefined") {
+    ;(globalThis as any).WebSocket = BeamflareWebSocket
+  }
+  if (typeof (globalThis as any).WebSocketRequestResponsePair === "undefined") {
+    ;(globalThis as any).WebSocketRequestResponsePair = class WebSocketRequestResponsePair {
+      readonly request: string
+      readonly response: string
+      constructor(request: string, response: string) {
+        this.request = String(request)
+        this.response = String(response)
+      }
+    }
+  }
   if (typeof (globalThis as any).self === "undefined") {
     ;(globalThis as any).self = globalThis
   }
