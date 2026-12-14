@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
+import { GenServer as RawGenServer } from "sunbeam"
 import type { AssetsSyncPayload } from "../bindings/AssetsStore"
 import type { QueueConsumerConfig, WireQueueItem } from "../bindings/QueueBinding"
 import type { RouteEntry } from "../routing/RouteTable"
@@ -265,3 +266,112 @@ export const NodeRouterDef = GenServer.define<
     }
   }
 })
+
+/**
+ * Unwraps either a raw `NodeRouterRawHandler` reply or `@tsbeam/effect` GenServer reply.
+ */
+export const callNodeRouterDirect = <T>(
+  nodeName: string,
+  msg: NodeRouterCall,
+  timeoutMs = 15000
+): T => {
+  const raw: any = RawGenServer.call({ name: NODE_ROUTER_NAME, node: nodeName }, msg, timeoutMs)
+  if (raw && typeof raw === "object" && "__tsbeam_effect_exit" in raw) {
+    if (raw.__tsbeam_effect_exit === "ok") return raw.value as T
+    const errVal = raw.error
+    throw errVal instanceof Error ? errVal : new Error(String(errVal?.message ?? errVal))
+  }
+  return raw as T
+}
+
+/**
+ * Zero-Fiber raw `sunbeam` GenServer handler for cross-node `beamflare_node_router`.
+ * Emits `@tsbeam/effect`-compatible `{ __tsbeam_effect_exit }` envelopes so both
+ * `callNodeRouterDirect` and legacy `GenServer.call` callers work identically,
+ * with ZERO `Effect` Fiber runtime overhead or multicore `Fiber.runLoop` races!
+ */
+export const NodeRouterRawHandler = {
+  init(handlers: NodeRouterHandlers) {
+    return { ok: handlers }
+  },
+
+  handleCall(msg: NodeRouterCall, from: any, handlers: NodeRouterHandlers) {
+    const okReply = (value: unknown) => ({ reply: { __tsbeam_effect_exit: "ok", value }, state: handlers })
+    const replyAsync = (p: Promise<unknown>) => {
+      p.then(
+        (value) => RawGenServer.reply(from, { __tsbeam_effect_exit: "ok", value }),
+        (error) => RawGenServer.reply(from, { __tsbeam_effect_exit: "error", error })
+      )
+      return { noreply: handlers }
+    }
+    try {
+      switch (msg._tag) {
+        case "GetInfo":
+          return okReply(handlers.getNodeInfo())
+        case "GetFullStatus":
+          return okReply(handlers.getFullStatus ? handlers.getFullStatus() : handlers.getNodeInfo())
+        case "Fetch":
+          return replyAsync(
+            handlers.handleLocalFetchSerialized(msg.bindingName, msg.objectIdHex, msg.objectName, msg.req)
+          )
+        case "Rpc":
+          return replyAsync(
+            handlers
+              .handleLocalRpc(msg.bindingName, msg.objectIdHex, msg.objectName, msg.method, msg.args)
+              .then(
+                (value) => ({ ok: true, value }),
+                (err: any) => ({ ok: false, message: err?.message ?? String(err) })
+              )
+          )
+        case "DeployBundle":
+          return replyAsync(
+            (handlers.handleRemoteDeploy ? handlers.handleRemoteDeploy(msg.payload) : Promise.resolve()).then(
+              () => ({ ok: true })
+            )
+          )
+        case "SyncAssetBlobs":
+          handlers.handleSyncAssetBlobs?.(msg.blobs)
+          return okReply({ ok: true })
+        case "SyncSecret":
+          handlers.handleSyncSecret?.(msg.scriptName, msg.name, msg.value)
+          return okReply({ ok: true })
+        case "DeleteSecret":
+          handlers.handleDeleteSecret?.(msg.scriptName, msg.name)
+          return okReply({ ok: true })
+        case "SyncRoute":
+          handlers.handleSyncRoute?.(msg.route)
+          return okReply({ ok: true })
+        case "DeleteRoute":
+          handlers.handleDeleteRoute?.(msg.id)
+          return okReply({ ok: true })
+        case "SyncSchedules":
+          handlers.handleSyncSchedules?.(msg.scriptName, msg.crons)
+          return okReply({ ok: true })
+        case "SyncQueueConsumer":
+          handlers.handleSyncQueueConsumer?.(msg.consumer)
+          return okReply({ ok: true })
+        case "QueueEnqueue":
+          handlers.handleQueueEnqueue?.(msg.queueName, msg.items)
+          return okReply({ ok: true })
+        case "InspectDo":
+          if (!handlers.handleLocalInspect) {
+            return { reply: { __tsbeam_effect_exit: "error", error: new Error("Local DO inspector not configured") }, state: handlers }
+          }
+          return replyAsync(handlers.handleLocalInspect(msg.bindingName, msg.objectIdHex, msg.objectName))
+        case "TriggerDoAlarm":
+          if (!handlers.handleLocalTriggerAlarm) {
+            return { reply: { __tsbeam_effect_exit: "error", error: new Error("Local DO alarm trigger not configured") }, state: handlers }
+          }
+          return replyAsync(handlers.handleLocalTriggerAlarm(msg.bindingName, msg.objectIdHex, msg.objectName))
+        case "GetDeployCatalog":
+          return okReply(
+            handlers.getDeployCatalog
+              ? handlers.getDeployCatalog()
+              : { scripts: [], secrets: {}, routes: [], schedules: [], assets: [] }
+          )
+      }
+    } catch (error) {
+      return { reply: { __tsbeam_effect_exit: "error", error }, state: handlers }
+    }
+  }
+}

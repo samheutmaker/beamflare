@@ -3,7 +3,10 @@ import os from "node:os"
 import path from "node:path"
 import { Context, Effect, Layer, type Scope } from "effect"
 import { BeamRuntime, Cluster, DynamicSupervisor, ETS, GenServer } from "@tsbeam/effect"
-import { GenServer as RawGenServer, HotReload as RawHotReload } from "sunbeam"
+import {
+  GenServer as RawGenServer,
+  HotReload as RawHotReload
+} from "sunbeam"
 import {
   OTEL_GLOBAL_SYM,
   wrapWorkerWithIsolatedOtel,
@@ -22,11 +25,13 @@ import {
   createServiceBinding
 } from "../bindings/CloudflareBindings"
 import {
+  callNodeRouterDirect,
   NODE_ROUTER_NAME,
-  NodeRouterDef,
+  NodeRouterRawHandler,
   type DeployCatalogSnapshot,
   type NodeInfo,
   type NodeRouterCall,
+  type NodeRouterHandlers,
   type RemoteDeployPayload
 } from "../cluster/NodeRouter"
 import { ownerFor } from "../cluster/ShardRing"
@@ -54,7 +59,7 @@ import { installCloudflareGlobals } from "../ws/WebSocketPair"
 import {
   type ActorSummary,
   type DoActorCall,
-  DurableObjectActorDef,
+  DurableObjectRawHandler,
   type QuePaxaContext
 } from "./DurableObjectActor"
 import { BeamflareDurableObjectId } from "./DurableObjectId"
@@ -250,46 +255,47 @@ export const start = (
           await quepaxaCtx.engine.catchUp()
         }
         const actorName = `bf_do_${instanceNonce}_${bindingName}_${id.toString()}`
-        const spec = await Effect.runPromise(
-          GenServer.childSpec(
-            DurableObjectActorDef,
-            {
-              bindingName,
-              id,
-              ctor: binding.constructor,
-              env,
-              dataDir,
-              quepaxa: quepaxaCtx,
-              onSummaryRegistered: (k, getter) => actorSummaries.raw.set(k, getter),
-              onSummaryRemoved: (k) => actorSummaries.raw.delete(k),
-              onAlarmFired: (bName, objId) => {
-                eventBus.emit("alarm_fired", `alarm() fired on ${bName}/${objId.slice(0, 10)}`, {
-                  bindingName: bName,
-                  objectId: objId
-                })
-              }
-            },
-            { id: actorName, name: actorName, restart: "transient" }
-          )
+        const spec = RawGenServer.childSpec(
+          DurableObjectRawHandler as any,
+          {
+            bindingName,
+            id,
+            ctor: binding.constructor,
+            env,
+            dataDir,
+            quepaxa: quepaxaCtx,
+            onSummaryRegistered: (k: string, getter: () => ActorSummary) => actorSummaries.raw.set(k, getter),
+            onSummaryRemoved: (k: string) => actorSummaries.raw.delete(k),
+            onAlarmFired: (bName: string, objId: string) => {
+              eventBus.emit("alarm_fired", `alarm() fired on ${bName}/${objId.slice(0, 10)}`, {
+                bindingName: bName,
+                objectId: objId
+              })
+            }
+          },
+          { id: actorName, name: actorName, restart: "transient" }
         )
         try {
-          await Effect.runPromise(DynamicSupervisor.startChild(objectSup, spec))
+          objectSup.raw.startChild(spec)
         } catch (err: any) {
           // Cross-process cold-start race (local Gateway vs remote NodeRouter): if already started, reuse!
           const msg = (err?.message || String(err)).toLowerCase()
           if (!msg.includes("already_started") && !msg.includes("already started")) {
             throw err
           }
-          const already = await Effect.runPromise(GenServer.whereis(actorName))
-          if (already._tag === "None") throw err
+          if (RawGenServer.whereis(actorName) === undefined) throw err
         }
         localActors.raw.set(key, actorName)
-        await Effect.runPromise(ETS.updateCounter(metrics, "objects_spawned", 1, 0).pipe(Effect.ignore))
-        eventBus.emit("do_spawn", `spawned ${bindingName}/${id.name ?? id.toString().slice(0, 12)}`, {
-          bindingName,
-          objectId: id.toString(),
-          name: id.name
-        })
+        try {
+          metrics.raw.updateCounter("objects_spawned", 1, 0)
+        } catch {}
+        if (eventBus.hasActiveWatchers()) {
+          eventBus.emit("do_spawn", `spawned ${bindingName}/${id.name ?? id.toString().slice(0, 12)}`, {
+            bindingName,
+            objectId: id.toString(),
+            name: id.name
+          })
+        }
         return actorName
       })()
 
@@ -303,55 +309,74 @@ export const start = (
 
     const callActorDirect = <T>(actorName: string, msg: DoActorCall): T => {
       const raw: any = RawGenServer.call(actorName, msg, 30000)
-      if (raw && typeof raw === "object" && "__tsbeam_effect_exit" in raw) {
-        if (raw.__tsbeam_effect_exit === "ok") return raw.value as T
-        const errVal = raw.error
-        throw errVal instanceof Error ? errVal : new Error(String(errVal?.message ?? errVal))
+      if (raw && typeof raw === "object") {
+        if ("__bf_ok" in raw) {
+          if (raw.__bf_ok === true) return raw.value as T
+          const errVal = raw.error
+          throw errVal instanceof Error ? errVal : new Error(String(errVal?.message ?? errVal))
+        }
+        if ("__tsbeam_effect_exit" in raw) {
+          if (raw.__tsbeam_effect_exit === "ok") return raw.value as T
+          const errVal = raw.error
+          throw errVal instanceof Error ? errVal : new Error(String(errVal?.message ?? errVal))
+        }
       }
       return raw as T
     }
 
-    const fetchLocal = async (
+    const callLocalFast = async <T>(
+      bindingName: string,
+      id: DurableObjectId,
+      msg: DoActorCall
+    ): Promise<T> => {
+      const key = `${bindingName}:${id.toString()}`
+      const existing = localActors.raw.get(key)
+      if (existing !== undefined) {
+        try {
+          return callActorDirect<T>(existing, msg)
+        } catch (err: any) {
+          const em = String(err?.message ?? err ?? "").toLowerCase()
+          if (!em.includes("noproc") && !em.includes("not alive") && !em.includes("not found")) {
+            throw err
+          }
+          localActors.raw.delete(key)
+          actorSummaries.raw.delete(key)
+        }
+      }
+      const actorName = await getOrSpawnLocalActor(bindingName, id)
+      return callActorDirect<T>(actorName, msg)
+    }
+
+    const fetchLocal = (
       bindingName: string,
       id: DurableObjectId,
       request: Request
-    ): Promise<Response> => {
-      const actorName = await getOrSpawnLocalActor(bindingName, id)
-      return callActorDirect<Response>(actorName, { _tag: "Fetch", req: request })
-    }
+    ): Promise<Response> => callLocalFast<Response>(bindingName, id, { _tag: "Fetch", req: request })
 
-    const fetchLocalSerialized = async (
+    const fetchLocalSerialized = (
       bindingName: string,
       objectIdHex: string,
       objectName: string | undefined,
       req: SerializedRequest
-    ): Promise<SerializedResponse> => {
-      const id = new BeamflareDurableObjectId(objectIdHex, objectName)
-      const actorName = await getOrSpawnLocalActor(bindingName, id)
-      return callActorDirect<SerializedResponse>(actorName, { _tag: "FetchSerialized", req })
-    }
+    ): Promise<SerializedResponse> =>
+      callLocalFast<SerializedResponse>(
+        bindingName,
+        new BeamflareDurableObjectId(objectIdHex, objectName),
+        { _tag: "FetchSerialized", req }
+      )
 
-    const rpcLocal = async (
+    const rpcLocal = (
       bindingName: string,
       id: DurableObjectId,
       method: string,
       args: ReadonlyArray<unknown>
-    ): Promise<unknown> => {
-      const actorName = await getOrSpawnLocalActor(bindingName, id)
-      return callActorDirect<unknown>(actorName, { _tag: "Rpc", method, args })
-    }
+    ): Promise<unknown> => callLocalFast<unknown>(bindingName, id, { _tag: "Rpc", method, args })
 
     const getPeerEndpoint = async (nodeName: string): Promise<NodeInfo> => {
-      const cached = await Effect.runPromise(ETS.get(peerCache, nodeName))
-      if (cached._tag === "Some") return cached.value
-      const info = await Effect.runPromise(
-        GenServer.call<NodeInfo, NodeRouterCall, Error>(
-          { name: NODE_ROUTER_NAME, node: nodeName },
-          { _tag: "GetInfo" },
-          { timeout: "5 seconds" }
-        )
-      )
-      await Effect.runPromise(ETS.set(peerCache, nodeName, info))
+      const cached = peerCache.raw.get(nodeName)
+      if (cached !== undefined) return cached
+      const info = callNodeRouterDirect<NodeInfo>(nodeName, { _tag: "GetInfo" }, 5000)
+      peerCache.raw.set(nodeName, info)
       return info
     }
 
@@ -687,13 +712,7 @@ export const start = (
         if (liveNodes.length <= 1) return false
         const ownerNode = ownerFor("queue", queueName, liveNodes)
         if (ownerNode === selfNode) return false
-        await Effect.runPromise(
-          GenServer.call(
-            { name: NODE_ROUTER_NAME, node: ownerNode },
-            { _tag: "QueueEnqueue", queueName, items } as NodeRouterCall,
-            { timeout: "10 seconds" }
-          )
-        )
+        callNodeRouterDirect(ownerNode, { _tag: "QueueEnqueue", queueName, items }, 10000)
         return true
       },
       onEvent: (kind, summary, data) => {
@@ -1512,39 +1531,47 @@ export const start = (
       }
     }
 
-    // 3. Register cross-node `beamflare_node_router` GenServer (for disterl calls from peers)
-    yield* GenServer.startLink(
-      NodeRouterDef,
-      {
-        handleLocalFetchSerialized: fetchLocalSerialized,
-        handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
-          rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
-        handleRemoteDeploy,
-        handleSyncAssetBlobs: (blobs) => {
-          for (const b of blobs) {
-            assetsStore.putBlob(b.hash, Buffer.from(b.bytesBase64, "base64"))
-          }
-        },
-        handleSyncSecret: applySecretLocal,
-        handleDeleteSecret: deleteSecretLocal,
-        handleSyncRoute: applyRouteLocal,
-        handleDeleteRoute: deleteRouteLocal,
-        handleSyncSchedules: applySchedulesLocal,
-        handleSyncQueueConsumer: applyQueueConsumerLocal,
-        handleQueueEnqueue: (queueName, items) => queueBroker.enqueueLocal(queueName, items),
-        handleLocalInspect: inspectLocalDo,
-        handleLocalTriggerAlarm: triggerLocalDoAlarm,
-        getDeployCatalog,
-        getNodeInfo: () => ({
-          node: selfNode,
-          httpHost: advertiseHost,
-          httpPort: boundPort,
-          activeObjects: localActors.raw.size
-        }),
-        getFullStatus: getStatus
+    // 3. Register cross-node `beamflare_node_router` GenServer (zero-Fiber raw sunbeam GenServer!)
+    const nodeRouterHandlers: NodeRouterHandlers = {
+      handleLocalFetchSerialized: fetchLocalSerialized,
+      handleLocalRpc: (bindingName, objectIdHex, objectName, method, args) =>
+        rpcLocal(bindingName, new BeamflareDurableObjectId(objectIdHex, objectName), method, args),
+      handleRemoteDeploy,
+      handleSyncAssetBlobs: (blobs) => {
+        for (const b of blobs) {
+          assetsStore.putBlob(b.hash, Buffer.from(b.bytesBase64, "base64"))
+        }
       },
-      { name: NODE_ROUTER_NAME }
-    ).pipe(Effect.mapError((e) => new Error(e.message)))
+      handleSyncSecret: applySecretLocal,
+      handleDeleteSecret: deleteSecretLocal,
+      handleSyncRoute: applyRouteLocal,
+      handleDeleteRoute: deleteRouteLocal,
+      handleSyncSchedules: applySchedulesLocal,
+      handleSyncQueueConsumer: applyQueueConsumerLocal,
+      handleQueueEnqueue: (queueName, items) => queueBroker.enqueueLocal(queueName, items),
+      handleLocalInspect: inspectLocalDo,
+      handleLocalTriggerAlarm: triggerLocalDoAlarm,
+      getDeployCatalog,
+      getNodeInfo: () => ({
+        node: selfNode,
+        httpHost: advertiseHost,
+        httpPort: boundPort,
+        activeObjects: localActors.raw.size
+      }),
+      getFullStatus: getStatus
+    }
+    yield* Effect.acquireRelease(
+      Effect.try({
+        try: () => RawGenServer.start(NodeRouterRawHandler as any, nodeRouterHandlers, { name: NODE_ROUTER_NAME }),
+        catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+      }),
+      () =>
+        Effect.sync(() => {
+          try {
+            RawGenServer.stop(NODE_ROUTER_NAME)
+          } catch {}
+        })
+    )
 
     // 3b. Joining-node auto-sync: whenever a new peer appears, pull any deployed scripts & secrets we don't have yet
     const syncedPeers = new Set<string>()

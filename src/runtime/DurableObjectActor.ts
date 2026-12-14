@@ -1,6 +1,7 @@
 import path from "node:path"
 import { Effect } from "effect"
 import { GenServer } from "@tsbeam/effect"
+import { GenServer as RawGenServer } from "sunbeam"
 import type { QuePaxaEngine } from "../consensus/QuePaxa"
 import {
   QuePaxaDurableObjectStorage,
@@ -127,7 +128,9 @@ export interface DurableObjectHost {
   readonly storage: DurableObjectStorage
   readonly instance: DurableObjectInstance
   readonly invokeFetch: (req: Request) => Promise<Response>
+  readonly invokeFetchFast: (req: Request) => Response | Promise<Response>
   readonly invokeRpc: (method: string, args: ReadonlyArray<unknown>) => Promise<unknown>
+  readonly invokeRpcFast: (method: string, args: ReadonlyArray<unknown>) => unknown | Promise<unknown>
   readonly inspect: () => Promise<DurableObjectInspection>
   readonly triggerAlarmNow: () => Promise<{ readonly fired: boolean; readonly hasAlarmHandler: boolean }>
   readonly getSummary: () => ActorSummary
@@ -156,26 +159,67 @@ export const createDurableObjectHost = (options: {
     : path.join(options.dataDir, options.bindingName, `${options.id.toString()}.sqlite`)
 
   let alarmTimer: ReturnType<typeof setTimeout> | null = null
+  let gateDepth = 0
   let concurrencyGate: Promise<void> = Promise.resolve()
   const activeWebSockets = new Set<BeamflareWebSocket>()
   const waitUntilPromises: Array<Promise<unknown>> = []
 
-  const enqueueExclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+  const runExclusive = <T>(fn: () => T | Promise<T>): T | Promise<T> => {
+    if (gateDepth === 0) {
+      gateDepth = 1
+      try {
+        const res = fn()
+        if (res && typeof (res as any).then === "function") {
+          let release!: () => void
+          concurrencyGate = new Promise<void>((r) => {
+            release = r
+          })
+          return (res as Promise<T>).then(
+            (val) => {
+              gateDepth--
+              release()
+              return val
+            },
+            (err) => {
+              gateDepth--
+              release()
+              throw err
+            }
+          )
+        }
+        gateDepth = 0
+        return res
+      } catch (err) {
+        gateDepth = 0
+        throw err
+      }
+    }
+    gateDepth++
     const run = concurrencyGate.then(fn, fn)
     concurrencyGate = run.then(
-      () => undefined,
-      () => undefined
+      () => {
+        gateDepth--
+      },
+      () => {
+        gateDepth--
+      }
     )
     return run
+  }
+
+  const enqueueExclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const out = runExclusive(fn)
+    return out && typeof (out as any).then === "function" ? (out as Promise<T>) : Promise.resolve(out as T)
   }
 
   let instance!: DurableObjectInstance
   let quepaxaStorage: QuePaxaDurableObjectStorage | null = null
 
-  const flushIfNeeded = async () => {
-    if (quepaxaStorage !== null) {
-      await quepaxaStorage.flushPendingSql()
+  const flushIfNeeded = (): Promise<void> | undefined => {
+    if (quepaxaStorage !== null && quepaxaStorage.hasPendingSql()) {
+      return quepaxaStorage.flushPendingSql()
     }
+    return undefined
   }
 
   const scheduleAlarmTimer = (scheduledTime: number | null) => {
@@ -294,29 +338,57 @@ export const createDurableObjectHost = (options: {
     storage,
     instance,
 
-    invokeFetch(req: Request): Promise<Response> {
+    invokeFetchFast(req: Request): Response | Promise<Response> {
       if (typeof instance.fetch !== "function") {
-        return Promise.resolve(new Response("Durable Object does not implement fetch()", { status: 405 }))
+        return new Response("Durable Object does not implement fetch()", { status: 405 })
       }
-      return enqueueExclusive(async () => {
-        const res = await instance.fetch!(req)
-        await flushIfNeeded()
-        return res
+      return runExclusive(() => {
+        const res = instance.fetch!(req)
+        if (res && typeof (res as any).then === "function") {
+          return (res as Promise<Response>).then((resolved) => {
+            const flush = flushIfNeeded()
+            return flush ? flush.then(() => resolved) : resolved
+          })
+        }
+        const flush = flushIfNeeded()
+        return flush ? flush.then(() => res as Response) : (res as Response)
+      })
+    },
+
+    invokeFetch(req: Request): Promise<Response> {
+      try {
+        const out = this.invokeFetchFast(req)
+        return out && typeof (out as any).then === "function" ? (out as Promise<Response>) : Promise.resolve(out as Response)
+      } catch (err) {
+        return Promise.reject(err)
+      }
+    },
+
+    invokeRpcFast(method: string, args: ReadonlyArray<unknown>): unknown | Promise<unknown> {
+      const fn = instance[method]
+      if (typeof fn !== "function") {
+        throw new Error(`Durable Object '${options.bindingName}' has no RPC method '${method}'`)
+      }
+      return runExclusive(() => {
+        const res = fn.apply(instance, args as Array<any>)
+        if (res && typeof (res as any).then === "function") {
+          return (res as Promise<unknown>).then((resolved) => {
+            const flush = flushIfNeeded()
+            return flush ? flush.then(() => resolved) : resolved
+          })
+        }
+        const flush = flushIfNeeded()
+        return flush ? flush.then(() => res) : res
       })
     },
 
     invokeRpc(method: string, args: ReadonlyArray<unknown>): Promise<unknown> {
-      const fn = instance[method]
-      if (typeof fn !== "function") {
-        return Promise.reject(
-          new Error(`Durable Object '${options.bindingName}' has no RPC method '${method}'`)
-        )
+      try {
+        const out = this.invokeRpcFast(method, args)
+        return out && typeof (out as any).then === "function" ? (out as Promise<unknown>) : Promise.resolve(out)
+      } catch (err) {
+        return Promise.reject(err)
       }
-      return enqueueExclusive(async () => {
-        const res = await fn.apply(instance, args as Array<any>)
-        await flushIfNeeded()
-        return res
-      })
     },
 
     inspect(): Promise<DurableObjectInspection> {
@@ -488,3 +560,72 @@ export const DurableObjectActorDef = GenServer.define<
       host.close()
     })
 })
+
+/**
+ * Zero-Fiber raw `sunbeam` GenServer handler for Durable Object actors.
+ * Eliminates per-call `Effect.tryPromise` / `Effect.map` / `runCallback` Fiber runtime
+ * overhead and redundant self-casts while preserving full OTP DynamicSupervisor isolation!
+ */
+export const DurableObjectRawHandler = {
+  init(arg: DoActorInit) {
+    try {
+      return { ok: createDurableObjectHost(arg) }
+    } catch (err: any) {
+      return { stop: err?.message || String(err) }
+    }
+  },
+
+  handleCall(msg: DoActorCall, from: any, host: DurableObjectHost) {
+    const replyAsync = (p: Promise<unknown>) => {
+      p.then(
+        (value) => RawGenServer.reply(from, { __bf_ok: true, value }),
+        (error) => RawGenServer.reply(from, { __bf_ok: false, error })
+      )
+      return { noreply: host }
+    }
+    try {
+      switch (msg._tag) {
+        case "Fetch": {
+          const out = host.invokeFetchFast(msg.req)
+          if (out && typeof (out as any).then === "function") return replyAsync(out as Promise<Response>)
+          return { reply: { __bf_ok: true, value: out }, state: host }
+        }
+        case "FetchSerialized": {
+          const p = (async () => {
+            const req = deserializeRequest(msg.req)
+            const res = await host.invokeFetch(req)
+            return await serializeResponse(res)
+          })()
+          return replyAsync(p)
+        }
+        case "Rpc": {
+          const out = host.invokeRpcFast(msg.method, msg.args)
+          if (out && typeof (out as any).then === "function") return replyAsync(out as Promise<unknown>)
+          return { reply: { __bf_ok: true, value: out }, state: host }
+        }
+        case "Inspect":
+          return replyAsync(host.inspect())
+        case "TriggerAlarm":
+          return replyAsync(host.triggerAlarmNow())
+        case "Stats":
+          return {
+            reply: {
+              __bf_ok: true,
+              value: {
+                bindingName: host.bindingName,
+                id: host.id.toString(),
+                databaseSize: host.storage.sql.databaseSize
+              }
+            },
+            state: host
+          }
+      }
+    } catch (error) {
+      return { reply: { __bf_ok: false, error }, state: host }
+    }
+  },
+
+  terminate(_reason: unknown, host: DurableObjectHost) {
+    host.close()
+  }
+}

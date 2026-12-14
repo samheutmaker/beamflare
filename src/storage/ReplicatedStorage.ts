@@ -23,8 +23,11 @@ const encodeValue = (value: unknown): string =>
     return v
   })
 
-const decodeValue = <T = unknown>(raw: string): T =>
-  JSON.parse(raw, (_k, v) => {
+const decodeValue = <T = unknown>(raw: string): T => {
+  if (!raw.includes("__bf_type")) {
+    return JSON.parse(raw) as T
+  }
+  return JSON.parse(raw, (_k, v) => {
     if (typeof v === "object" && v !== null && "__bf_type" in v) {
       switch (v.__bf_type) {
         case "u8": return new Uint8Array(Buffer.from(v.data, "base64"))
@@ -40,6 +43,7 @@ const decodeValue = <T = unknown>(raw: string): T =>
     }
     return v
   }) as T
+}
 
 class MemorySqlCursor<T = Record<string, unknown>> implements SqlStorageCursor<T> {
   private readonly rows: Array<T>
@@ -95,6 +99,7 @@ class MemorySqlCursor<T = Record<string, unknown>> implements SqlStorageCursor<T
  */
 export class QuePaxaStateMachine {
   private readonly kvTable: RawEtsTable<string, string>
+  private readonly scopeKvIndex = new Map<string, Map<string, string>>()
   private readonly sqlDbs: RawEtsTable<string, DatabaseSync>
   private readonly sqlTables: RawEtsTable<string, ReadonlyArray<string>>
   private readonly alarms: RawEtsTable<string, number>
@@ -149,13 +154,29 @@ export class QuePaxaStateMachine {
 
   kvSet(scopeKey: string, key: string, valueJson: string): void {
     this.kvTable.set(this.compositeKey(scopeKey, key), valueJson)
+    let bucket = this.scopeKvIndex.get(scopeKey)
+    if (!bucket) {
+      bucket = new Map<string, string>()
+      this.scopeKvIndex.set(scopeKey, bucket)
+    }
+    bucket.set(key, valueJson)
   }
 
   kvDelete(scopeKey: string, key: string): boolean {
+    const bucket = this.scopeKvIndex.get(scopeKey)
+    if (bucket) bucket.delete(key)
     return this.kvTable.delete(this.compositeKey(scopeKey, key))
   }
 
   kvClearScope(scopeKey: string): void {
+    const bucket = this.scopeKvIndex.get(scopeKey)
+    if (bucket) {
+      for (const k of bucket.keys()) {
+        this.kvTable.delete(this.compositeKey(scopeKey, k))
+      }
+      bucket.clear()
+      return
+    }
     const prefix = `${scopeKey}\0`
     for (const [ck] of this.kvTable.entries()) {
       if (ck.startsWith(prefix)) this.kvTable.delete(ck)
@@ -163,13 +184,14 @@ export class QuePaxaStateMachine {
   }
 
   kvEntries(scopeKey: string): Array<readonly [string, string]> {
-    const prefix = `${scopeKey}\0`
-    const pLen = prefix.length
+    const bucket = this.scopeKvIndex.get(scopeKey)
+    if (!bucket || bucket.size === 0) return []
     const out: Array<readonly [string, string]> = []
-    for (const [ck, v] of this.kvTable.entries()) {
-      if (ck.startsWith(prefix)) {
-        out.push([ck.slice(pLen), v])
-      }
+    for (const [k, v] of bucket.entries()) {
+      out.push([k, v])
+    }
+    if (out.length > 1) {
+      out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     }
     return out
   }
@@ -305,11 +327,15 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     const pendingSql = this.pendingSqlOps
     const qpEngine = this.engine
 
-    this.sql = {
-      exec<T = Record<string, unknown>>(
-        query: string,
-        ...bindings: ReadonlyArray<unknown>
-      ): SqlStorageCursor<T> {
+    interface CachedDoStmt {
+      readonly ps: ReturnType<DatabaseSync["prepare"]> | null
+      readonly returnsRows: boolean
+      readonly isMultiStmt: boolean
+    }
+    const stmtCache = new Map<string, CachedDoStmt>()
+    const getStmt = (query: string): CachedDoStmt => {
+      let entry = stmtCache.get(query)
+      if (!entry) {
         const trimmed = query.trim()
         sm.trackSqlQueryTables(scopeKey, trimmed)
         const upper = trimmed.toUpperCase()
@@ -319,9 +345,35 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
           upper.startsWith("WITH") ||
           upper.startsWith("EXPLAIN") ||
           upper.includes("RETURNING")
+        const isMultiStmt = !returnsRows && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1
+        entry = {
+          ps: isMultiStmt ? null : db.prepare(query),
+          returnsRows,
+          isMultiStmt
+        }
+        if (stmtCache.size >= 128) {
+          const oldest = stmtCache.keys().next().value
+          if (oldest !== undefined) stmtCache.delete(oldest)
+        }
+        stmtCache.set(query, entry)
+      }
+      return entry
+    }
 
-        if (returnsRows) {
-          const rows = db.prepare(query).all(...(bindings as Array<any>)) as Array<T>
+    this.sql = {
+      exec<T = Record<string, unknown>>(
+        query: string,
+        ...bindings: ReadonlyArray<unknown>
+      ): SqlStorageCursor<T> {
+        const entry = getStmt(query)
+
+        if (entry.returnsRows) {
+          const ps = entry.ps!
+          const rows = (
+            bindings.length > 0
+              ? (ps.all as (...a: Array<any>) => Array<T>)(...(bindings as Array<any>))
+              : (ps.all as () => Array<T>)()
+          ) as Array<T>
           const colNames = rows.length > 0 && typeof rows[0] === "object" && rows[0] !== null
             ? Object.keys(rows[0] as Record<string, unknown>)
             : []
@@ -331,10 +383,15 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
         // Apply locally immediately for read-your-own-writes inside the synchronous SQL call,
         // and queue the deterministic SQL mutation to be replicated via QuePaxa before reply!
         let written = 0
-        if (bindings.length === 0 && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1) {
+        if (bindings.length === 0 && entry.isMultiStmt) {
           db.exec(query)
         } else {
-          const res = db.prepare(query).run(...(bindings as Array<any>)) as { changes?: number }
+          const ps = entry.ps ?? db.prepare(query)
+          const res = (
+            bindings.length > 0
+              ? (ps.run as (...a: Array<any>) => any)(...(bindings as Array<any>))
+              : (ps.run as () => any)()
+          ) as { changes?: number }
           written = typeof res?.changes === "number" ? res.changes : 0
         }
         pendingSql.push({
@@ -362,37 +419,43 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     }
   }
 
+  hasPendingSql(): boolean {
+    return this.pendingSqlOps.length > 0
+  }
+
   /**
    * Flushes any queued synchronous `storage.sql.exec()` writes through QuePaxa
    * consensus so every replica persists them to its local `otp:dets` log before
    * the Durable Object returns its response!
    */
-  async flushPendingSql(): Promise<void> {
-    if (this.pendingSqlOps.length === 0) return
+  flushPendingSql(): Promise<void> {
+    if (this.pendingSqlOps.length === 0) return Promise.resolve()
     const batch = this.pendingSqlOps.splice(0, this.pendingSqlOps.length)
-    try {
-      await this.engine.propose(this.scopeKey, batch)
-    } catch (err) {
-      this.pendingSqlOps.unshift(...batch)
-      throw err
-    }
+    return this.engine.propose(this.scopeKey, batch).then(
+      () => undefined,
+      (err) => {
+        this.pendingSqlOps.unshift(...batch)
+        throw err
+      }
+    )
   }
 
   get<T = unknown>(key: string): Promise<T | undefined>
   get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>
-  async get<T = unknown>(
+  get<T = unknown>(
     keyOrKeys: string | ReadonlyArray<string>
   ): Promise<T | undefined | Map<string, T>> {
     if (Array.isArray(keyOrKeys)) {
       const out = new Map<string, T>()
-      for (const k of keyOrKeys) {
+      for (let i = 0; i < keyOrKeys.length; i++) {
+        const k = keyOrKeys[i]
         const raw = this.sm.kvGet(this.scopeKey, k)
         if (raw !== undefined) out.set(k, decodeValue<T>(raw))
       }
-      return out
+      return Promise.resolve(out)
     }
     const raw = this.sm.kvGet(this.scopeKey, keyOrKeys as string)
-    return raw === undefined ? undefined : decodeValue<T>(raw)
+    return Promise.resolve(raw === undefined ? undefined : decodeValue<T>(raw))
   }
 
   put<T = unknown>(key: string, value: T): Promise<void>
@@ -431,7 +494,7 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     await this.engine.propose(this.scopeKey, [{ kind: "kv_delete_all" }])
   }
 
-  async list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+  list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
     let pairs = this.sm.kvEntries(this.scopeKey)
 
     if (options?.prefix !== undefined) {
@@ -458,10 +521,10 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     }
 
     const out = new Map<string, T>()
-    for (const [k, raw] of pairs) {
-      out.set(k, decodeValue<T>(raw))
+    for (let i = 0; i < pairs.length; i++) {
+      out.set(pairs[i][0], decodeValue<T>(pairs[i][1]))
     }
-    return out
+    return Promise.resolve(out)
   }
 
   transactionSync<T>(closure: () => T): T {

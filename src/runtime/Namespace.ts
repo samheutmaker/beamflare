@@ -1,6 +1,5 @@
-import { Effect } from "effect"
-import { Cluster, GenServer } from "@tsbeam/effect"
-import { NODE_ROUTER_NAME, type NodeInfo, type NodeRouterCall } from "../cluster/NodeRouter"
+import { Cluster as RawCluster } from "sunbeam"
+import { callNodeRouterDirect, type NodeInfo, type NodeRouterCall } from "../cluster/NodeRouter"
 import { ownerFor } from "../cluster/ShardRing"
 import type {
   DurableObjectId,
@@ -58,20 +57,7 @@ export const createNamespace = (
   const makeStub = (id: DurableObjectId): DurableObjectStub => {
     const idHex = id.toString()
 
-    const fetchFn = async (
-      requestOrUrl: Request | URL | string,
-      init?: RequestInit
-    ): Promise<Response> => {
-      const req = toRequest(requestOrUrl, init)
-      const selfNode = dispatcher.getSelfNode()
-      const liveNodes = dispatcher.getLiveNodes()
-      const ownerNode = ownerFor(bindingName, idHex, liveNodes)
-
-      // Local fast path: object lives on this BEAM node
-      if (ownerNode === selfNode) {
-        return await dispatcher.fetchLocal(bindingName, id, req)
-      }
-
+    const fetchRemote = async (ownerNode: string, req: Request): Promise<Response> => {
       // Remote WebSocket upgrade: return a transparent proxy marker to the HTTP/WS Gateway
       // so the client TCP socket pipes directly to the owning node's live DO actor!
       if ((req.headers.get("upgrade") || "").toLowerCase() === "websocket") {
@@ -100,14 +86,50 @@ export const createNamespace = (
         objectName: id.name,
         req: serializedReq
       }
-      const serializedRes = await Effect.runPromise(
-        GenServer.call<SerializedResponse, NodeRouterCall, Error>(
-          { name: NODE_ROUTER_NAME, node: ownerNode },
-          msg,
-          { timeout: "15 seconds" }
-        )
-      )
+      const serializedRes = callNodeRouterDirect<SerializedResponse>(ownerNode, msg, 15000)
       return deserializeResponse(serializedRes)
+    }
+
+    const fetchFn = (
+      requestOrUrl: Request | URL | string,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const req = toRequest(requestOrUrl, init)
+      const selfNode = dispatcher.getSelfNode()
+      const liveNodes = dispatcher.getLiveNodes()
+      const ownerNode = liveNodes.length <= 1 ? selfNode : ownerFor(bindingName, idHex, liveNodes)
+
+      // Zero-async-spawn local fast path: object lives on this BEAM node
+      if (ownerNode === selfNode) {
+        return dispatcher.fetchLocal(bindingName, id, req)
+      }
+      return fetchRemote(ownerNode, req)
+    }
+
+    const rpcRemote = async (
+      ownerNode: string,
+      method: string,
+      args: ReadonlyArray<unknown>
+    ): Promise<unknown> => {
+      dispatcher.recordRemoteHop({ toNode: ownerNode, bindingName, objectId: idHex, kind: "rpc" })
+
+      const msg: NodeRouterCall = {
+        _tag: "Rpc",
+        bindingName,
+        objectIdHex: idHex,
+        objectName: id.name,
+        method,
+        args
+      }
+      const result = callNodeRouterDirect<{ readonly ok: boolean; readonly value?: unknown; readonly message?: string }>(
+        ownerNode,
+        msg,
+        15000
+      )
+      if (!result.ok) {
+        throw new Error(result.message ?? `Remote RPC '${method}' failed on ${ownerNode}`)
+      }
+      return result.value
     }
 
     const base = {
@@ -126,36 +148,15 @@ export const createNamespace = (
           return undefined
         }
         const method = String(prop)
-        return async (...args: Array<unknown>) => {
+        return (...args: Array<unknown>) => {
           const selfNode = dispatcher.getSelfNode()
           const liveNodes = dispatcher.getLiveNodes()
-          const ownerNode = ownerFor(bindingName, idHex, liveNodes)
+          const ownerNode = liveNodes.length <= 1 ? selfNode : ownerFor(bindingName, idHex, liveNodes)
 
           if (ownerNode === selfNode) {
-            return await dispatcher.rpcLocal(bindingName, id, method, args)
+            return dispatcher.rpcLocal(bindingName, id, method, args)
           }
-
-          dispatcher.recordRemoteHop({ toNode: ownerNode, bindingName, objectId: idHex, kind: "rpc" })
-
-          const msg: NodeRouterCall = {
-            _tag: "Rpc",
-            bindingName,
-            objectIdHex: idHex,
-            objectName: id.name,
-            method,
-            args
-          }
-          const result = await Effect.runPromise(
-            GenServer.call<{ readonly ok: boolean; readonly value?: unknown; readonly message?: string }, NodeRouterCall, Error>(
-              { name: NODE_ROUTER_NAME, node: ownerNode },
-              msg,
-              { timeout: "15 seconds" }
-            )
-          )
-          if (!result.ok) {
-            throw new Error(result.message ?? `Remote RPC '${method}' failed on ${ownerNode}`)
-          }
-          return result.value
+          return rpcRemote(ownerNode, method, args)
         }
       }
     })
@@ -180,8 +181,15 @@ export const createNamespace = (
   }
 }
 
+let cachedSelfNode: string | null = null
+let cachedSoloNodes: ReadonlyArray<string> | null = null
+
 export const getLiveClusterNodes = (): ReadonlyArray<string> => {
-  const self = Effect.runSync(Cluster.self)
-  const peers = Effect.runSync(Cluster.nodes)
-  return [self, ...peers].sort()
+  if (cachedSelfNode === null) {
+    cachedSelfNode = RawCluster.self()
+    cachedSoloNodes = [cachedSelfNode]
+  }
+  const peers = RawCluster.nodes()
+  if (peers.length === 0) return cachedSoloNodes!
+  return [cachedSelfNode, ...peers].sort()
 }

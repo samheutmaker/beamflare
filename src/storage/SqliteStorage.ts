@@ -37,8 +37,11 @@ const encodeValue = (value: unknown): string =>
     return v
   })
 
-const decodeValue = <T = unknown>(raw: string): T =>
-  JSON.parse(raw, (_k, v) => {
+const decodeValue = <T = unknown>(raw: string): T => {
+  if (!raw.includes("__bf_type")) {
+    return JSON.parse(raw) as T
+  }
+  return JSON.parse(raw, (_k, v) => {
     if (typeof v === "object" && v !== null && "__bf_type" in v) {
       switch (v.__bf_type) {
         case "u8":
@@ -59,6 +62,7 @@ const decodeValue = <T = unknown>(raw: string): T =>
     }
     return v
   }) as T
+}
 
 // ===========================================================================
 // Cloudflare-Compatible SQLite Cursor (`ctx.storage.sql.exec(...)`)
@@ -118,6 +122,9 @@ class BeamflareSqlCursor<T = Record<string, unknown>> implements SqlStorageCurso
 export class BeamflareSqliteStorage implements DurableObjectStorage {
   private readonly db: DatabaseSync
   private readonly onAlarmChanged?: (scheduledTime: number | null) => void
+  private readonly kvGetStmt: ReturnType<DatabaseSync["prepare"]>
+  private readonly kvPutStmt: ReturnType<DatabaseSync["prepare"]>
+  private readonly kvDelStmt: ReturnType<DatabaseSync["prepare"]>
   readonly sql: SqlStorage
 
   constructor(
@@ -149,19 +156,21 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
       );
     `)
 
+    this.kvGetStmt = this.db.prepare("SELECT v FROM __beamflare_kv WHERE k = ?")
+    this.kvPutStmt = this.db.prepare("INSERT OR REPLACE INTO __beamflare_kv (k, v) VALUES (?, ?)")
+    this.kvDelStmt = this.db.prepare("DELETE FROM __beamflare_kv WHERE k = ?")
+
     const db = this.db
-    this.sql = {
-      exec<T = Record<string, unknown>>(
-        query: string,
-        ...bindings: ReadonlyArray<unknown>
-      ): SqlStorageCursor<T> {
+    interface CachedSqlStmt {
+      readonly ps: ReturnType<DatabaseSync["prepare"]> | null
+      readonly returnsRows: boolean
+      readonly isMultiStmt: boolean
+    }
+    const stmtCache = new Map<string, CachedSqlStmt>()
+    const getStmt = (query: string): CachedSqlStmt => {
+      let entry = stmtCache.get(query)
+      if (!entry) {
         const trimmed = query.trim()
-        // Multi-statement DDL/exec without bindings (e.g. CREATE TABLE ...; CREATE INDEX ...;)
-        if (bindings.length === 0 && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1) {
-          db.exec(query)
-          return new BeamflareSqlCursor<T>([], [], 0, 0)
-        }
-        const stmt = db.prepare(query)
         const upper = trimmed.toUpperCase()
         const returnsRows =
           upper.startsWith("SELECT") ||
@@ -169,16 +178,51 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
           upper.startsWith("WITH") ||
           upper.startsWith("EXPLAIN") ||
           upper.includes("RETURNING")
+        const isMultiStmt = !returnsRows && trimmed.includes(";") && trimmed.indexOf(";") < trimmed.length - 1
+        entry = {
+          ps: isMultiStmt ? null : db.prepare(query),
+          returnsRows,
+          isMultiStmt
+        }
+        if (stmtCache.size >= 128) {
+          const oldest = stmtCache.keys().next().value
+          if (oldest !== undefined) stmtCache.delete(oldest)
+        }
+        stmtCache.set(query, entry)
+      }
+      return entry
+    }
 
-        if (returnsRows) {
-          const rows = stmt.all(...(bindings as Array<any>)) as Array<T>
+    this.sql = {
+      exec<T = Record<string, unknown>>(
+        query: string,
+        ...bindings: ReadonlyArray<unknown>
+      ): SqlStorageCursor<T> {
+        const entry = getStmt(query)
+        // Multi-statement DDL/exec without bindings (e.g. CREATE TABLE ...; CREATE INDEX ...;)
+        if (bindings.length === 0 && entry.isMultiStmt) {
+          db.exec(query)
+          return new BeamflareSqlCursor<T>([], [], 0, 0)
+        }
+        const stmt = entry.ps ?? db.prepare(query)
+
+        if (entry.returnsRows) {
+          const rows = (
+            bindings.length > 0
+              ? (stmt.all as (...a: Array<any>) => Array<T>)(...(bindings as Array<any>))
+              : (stmt.all as () => Array<T>)()
+          ) as Array<T>
           const colNames = rows.length > 0 && typeof rows[0] === "object" && rows[0] !== null
             ? Object.keys(rows[0] as Record<string, unknown>)
             : []
           return new BeamflareSqlCursor<T>(rows, colNames, rows.length, 0)
         }
 
-        const res = stmt.run(...(bindings as Array<any>)) as { changes?: number }
+        const res = (
+          bindings.length > 0
+            ? (stmt.run as (...a: Array<any>) => any)(...(bindings as Array<any>))
+            : (stmt.run as () => any)()
+        ) as { changes?: number }
         const written = typeof res?.changes === "number" ? res.changes : 0
         return new BeamflareSqlCursor<T>([], [], 0, written)
       },
@@ -201,73 +245,80 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
 
   get<T = unknown>(key: string): Promise<T | undefined>
   get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>
-  async get<T = unknown>(
+  get<T = unknown>(
     keyOrKeys: string | ReadonlyArray<string>
   ): Promise<T | undefined | Map<string, T>> {
-    if (Array.isArray(keyOrKeys)) {
-      const out = new Map<string, T>()
-      const stmt = this.db.prepare("SELECT v FROM __beamflare_kv WHERE k = ?")
-      for (const k of keyOrKeys) {
-        const row = stmt.get(k) as { v: string } | undefined
-        if (row !== undefined) {
-          out.set(k, decodeValue<T>(row.v))
+    try {
+      if (Array.isArray(keyOrKeys)) {
+        const out = new Map<string, T>()
+        for (let i = 0; i < keyOrKeys.length; i++) {
+          const k = keyOrKeys[i]
+          const row = this.kvGetStmt.get(k) as { v: string } | undefined
+          if (row !== undefined) {
+            out.set(k, decodeValue<T>(row.v))
+          }
         }
+        return Promise.resolve(out)
       }
-      return out
+      const row = this.kvGetStmt.get(keyOrKeys as string) as { v: string } | undefined
+      return Promise.resolve(row === undefined ? undefined : decodeValue<T>(row.v))
+    } catch (err) {
+      return Promise.reject(err)
     }
-    const row = this.db.prepare("SELECT v FROM __beamflare_kv WHERE k = ?").get(keyOrKeys as string) as
-      | { v: string }
-      | undefined
-    return row === undefined ? undefined : decodeValue<T>(row.v)
   }
 
   put<T = unknown>(key: string, value: T): Promise<void>
   put<T = unknown>(entries: Record<string, T>): Promise<void>
-  async put<T = unknown>(keyOrEntries: string | Record<string, T>, value?: T): Promise<void> {
-    const stmt = this.db.prepare(
-      "INSERT OR REPLACE INTO __beamflare_kv (k, v) VALUES (?, ?)"
-    )
-    if (typeof keyOrEntries === "string") {
-      stmt.run(keyOrEntries, encodeValue(value))
-      return
-    }
-    this.db.exec("BEGIN")
+  put<T = unknown>(keyOrEntries: string | Record<string, T>, value?: T): Promise<void> {
     try {
-      for (const [k, v] of Object.entries(keyOrEntries)) {
-        stmt.run(k, encodeValue(v))
+      if (typeof keyOrEntries === "string") {
+        this.kvPutStmt.run(keyOrEntries, encodeValue(value))
+        return Promise.resolve()
       }
-      this.db.exec("COMMIT")
-    } catch (err) {
+      this.db.exec("BEGIN")
       try {
-        this.db.exec("ROLLBACK")
-      } catch {}
-      throw err
+        for (const [k, v] of Object.entries(keyOrEntries)) {
+          this.kvPutStmt.run(k, encodeValue(v))
+        }
+        this.db.exec("COMMIT")
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK")
+        } catch {}
+        throw err
+      }
+      return Promise.resolve()
+    } catch (err) {
+      return Promise.reject(err)
     }
   }
 
   delete(key: string): Promise<boolean>
   delete(keys: ReadonlyArray<string>): Promise<number>
-  async delete(keyOrKeys: string | ReadonlyArray<string>): Promise<boolean | number> {
-    const stmt = this.db.prepare("DELETE FROM __beamflare_kv WHERE k = ?")
-    if (typeof keyOrKeys === "string") {
-      const res = stmt.run(keyOrKeys) as { changes?: number }
-      return (res?.changes ?? 0) > 0
-    }
-    let deleted = 0
-    this.db.exec("BEGIN")
+  delete(keyOrKeys: string | ReadonlyArray<string>): Promise<boolean | number> {
     try {
-      for (const k of keyOrKeys) {
-        const res = stmt.run(k) as { changes?: number }
-        if ((res?.changes ?? 0) > 0) deleted++
+      if (typeof keyOrKeys === "string") {
+        const res = this.kvDelStmt.run(keyOrKeys) as { changes?: number }
+        return Promise.resolve((res?.changes ?? 0) > 0)
       }
-      this.db.exec("COMMIT")
-    } catch (err) {
+      let deleted = 0
+      this.db.exec("BEGIN")
       try {
-        this.db.exec("ROLLBACK")
-      } catch {}
-      throw err
+        for (let i = 0; i < keyOrKeys.length; i++) {
+          const res = this.kvDelStmt.run(keyOrKeys[i]) as { changes?: number }
+          if ((res?.changes ?? 0) > 0) deleted++
+        }
+        this.db.exec("COMMIT")
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK")
+        } catch {}
+        throw err
+      }
+      return Promise.resolve(deleted)
+    } catch (err) {
+      return Promise.reject(err)
     }
-    return deleted
   }
 
   async deleteAll(): Promise<void> {
