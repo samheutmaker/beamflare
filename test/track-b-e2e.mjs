@@ -36,7 +36,7 @@ async function waitFor(fn, timeoutMs = 25000) {
 function startNode(idx, port, nodeDir) {
   fs.mkdirSync(nodeDir, { recursive: true })
   const child = spawn(
-    "tsbeam",
+    process.env.SUNBEAM_BIN || "sunbeam",
     ["run", "--name", `${PREFIX}${idx}@127.0.0.1`, "--cookie", COOKIE, "src/server.ts"],
     {
       cwd: process.cwd(),

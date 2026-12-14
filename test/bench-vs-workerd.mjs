@@ -42,12 +42,14 @@ function getRssMb(pidPattern) {
   return (kb / 1024).toFixed(1)
 }
 
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 64 })
+
 function httpReq(hostname, port, reqPath, method = "GET", headers = {}, body = null) {
   return new Promise((resolve) => {
     const t0 = performance.now()
     const hdrs = { ...headers }
     if (body && !hdrs["content-length"]) hdrs["content-length"] = Buffer.byteLength(body)
-    const req = http.request({ hostname, port, path: reqPath, method, headers: hdrs }, (res) => {
+    const req = http.request({ hostname, port, path: reqPath, method, headers: hdrs, agent: keepAliveAgent }, (res) => {
       let bytes = 0
       res.on("data", (c) => { bytes += c.length })
       res.on("end", () => resolve({

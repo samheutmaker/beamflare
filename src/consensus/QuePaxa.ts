@@ -314,7 +314,17 @@ export class QuePaxaEngine {
   private totalProposals = 0
   private roundsExecuted = 0
   private appliedSlot = 0
-  private proposeQueue: Promise<void> = Promise.resolve()
+  private proposalSeq = 0
+  private drainingGroups = false
+  private readonly pendingGroups: Array<{
+    readonly scopeKey: string
+    readonly ops: Array<StorageOp>
+    readonly options?: { readonly forceNonLeader?: boolean }
+    readonly waiters: Array<{
+      readonly resolve: (r: { readonly entry: QuePaxaLogEntry; readonly decidedPhase: 0 | 2; readonly rounds: number }) => void
+      readonly reject: (err: unknown) => void
+    }>
+  }> = []
 
   private readonly selfNodeInternal?: string
   private readonly onDecision?: (info: {
@@ -422,12 +432,53 @@ export class QuePaxaEngine {
     ops: ReadonlyArray<StorageOp>,
     options?: { readonly forceNonLeader?: boolean }
   ): Promise<{ readonly entry: QuePaxaLogEntry; readonly decidedPhase: 0 | 2; readonly rounds: number }> {
-    const task = this.proposeQueue.then(() => this.proposeInternal(scopeKey, ops, options))
-    this.proposeQueue = task.then(
-      () => undefined,
-      () => undefined
-    )
-    return task
+    return new Promise((resolve, reject) => {
+      // Serialize enrollment onto the single JS event-loop turn so concurrent multicore
+      // HTTP processes safely coalesce into linearizable group-commit batches!
+      queueMicrotask(() => {
+        const allowCoalesce = !options?.forceNonLeader
+        const tail = this.pendingGroups.length > 0 ? this.pendingGroups[this.pendingGroups.length - 1] : undefined
+        if (allowCoalesce && tail && !tail.options?.forceNonLeader && tail.scopeKey === scopeKey && tail.ops.length < 64) {
+          for (let i = 0; i < ops.length; i++) tail.ops.push(ops[i])
+          tail.waiters.push({ resolve, reject })
+        } else {
+          this.pendingGroups.push({
+            scopeKey,
+            ops: [...ops],
+            options,
+            waiters: [{ resolve, reject }]
+          })
+        }
+        if (!this.drainingGroups) {
+          this.drainingGroups = true
+          void this.drainPendingGroups()
+        }
+      })
+    })
+  }
+
+  private async drainPendingGroups(): Promise<void> {
+    try {
+      while (this.pendingGroups.length > 0) {
+        const group = this.pendingGroups.shift()!
+        try {
+          const result = await this.proposeInternal(group.scopeKey, group.ops, group.options)
+          for (let i = 0; i < group.waiters.length; i++) {
+            group.waiters[i].resolve(result)
+          }
+        } catch (err) {
+          for (let i = 0; i < group.waiters.length; i++) {
+            group.waiters[i].reject(err)
+          }
+        }
+      }
+    } finally {
+      this.drainingGroups = false
+      if (this.pendingGroups.length > 0) {
+        this.drainingGroups = true
+        void this.drainPendingGroups()
+      }
+    }
   }
 
   private async proposeInternal(
@@ -436,7 +487,7 @@ export class QuePaxaEngine {
     options?: { readonly forceNonLeader?: boolean }
   ): Promise<{ readonly entry: QuePaxaLogEntry; readonly decidedPhase: 0 | 2; readonly rounds: number }> {
     this.totalProposals++
-    const proposalId = `${this.selfNode}:${crypto.randomBytes(8).toString("hex")}`
+    const proposalId = `${this.instanceId}:${++this.proposalSeq}`
     const timestamp = Date.now()
 
     for (let attempt = 0; attempt < 32; attempt++) {

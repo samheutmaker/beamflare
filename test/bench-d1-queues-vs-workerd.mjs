@@ -38,16 +38,21 @@ async function waitForHttp(url, timeoutMs = 45000) {
   throw new Error(`Timed out waiting for ${url}`)
 }
 
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 64 })
+
 function httpReq(port, reqPath, method = "GET", body = null) {
   return new Promise((resolve) => {
     const t0 = performance.now()
     const headers = body
       ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) }
       : {}
-    const req = http.request({ hostname: "127.0.0.1", port, path: reqPath, method, headers }, (res) => {
-      res.resume()
-      res.on("end", () => resolve({ status: res.statusCode || 0, ms: performance.now() - t0 }))
-    })
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path: reqPath, method, headers, agent: keepAliveAgent },
+      (res) => {
+        res.resume()
+        res.on("end", () => resolve({ status: res.statusCode || 0, ms: performance.now() - t0 }))
+      }
+    )
     req.on("error", () => resolve({ status: 0, ms: performance.now() - t0 }))
     if (body) req.end(body)
     else req.end()
@@ -173,7 +178,7 @@ async function waitForQueueDrain(port, expected, timeoutMs = 20000) {
   while (Date.now() < deadline) {
     const r = await (await fetch(`http://127.0.0.1:${port}/q/count`)).json()
     if (r.cnt >= expected) return { cnt: r.cnt, drainMs: Math.round(performance.now() - t0) }
-    await sleep(30)
+    await sleep(5)
   }
   const r = await (await fetch(`http://127.0.0.1:${port}/q/count`)).json()
   return { cnt: r.cnt, drainMs: -1 }

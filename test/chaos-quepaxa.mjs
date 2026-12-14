@@ -33,7 +33,7 @@ async function waitForStatus(port, pred, timeoutMs = 15000) {
 function launchNode(idx, port, nodeDataDir) {
   const nodeName = `${PREFIX}${idx + 1}@127.0.0.1`
   const child = spawn(
-    "tsbeam",
+    process.env.SUNBEAM_BIN || "sunbeam",
     ["run", "--name", nodeName, "--cookie", COOKIE, "examples/distributed-task-mesh/node.ts"],
     {
       cwd: process.cwd(),

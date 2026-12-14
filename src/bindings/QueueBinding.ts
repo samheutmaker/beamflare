@@ -64,6 +64,19 @@ export interface WireQueueItem {
   readonly deliverAtMs: number
 }
 
+/**
+ * In-memory queue item: holds decoded `body` directly for zero-copy local delivery
+ * (avoiding JSON.stringify + JSON.parse roundtrips on the hot path!).
+ */
+interface LocalQueueItem {
+  readonly id: string
+  readonly body: unknown
+  readonly contentType: QueueContentType
+  readonly timestampMs: number
+  readonly attempts: number
+  readonly deliverAtMs: number
+}
+
 export interface QueueStats {
   readonly queueName: string
   readonly pending: number
@@ -95,6 +108,24 @@ const decodeQueueBody = (encoded: string, contentType: QueueContentType): unknow
   }
 }
 
+const toWireItem = (it: LocalQueueItem): WireQueueItem => ({
+  id: it.id,
+  bodyEncoded: encodeQueueBody(it.body, it.contentType),
+  contentType: it.contentType,
+  timestampMs: it.timestampMs,
+  attempts: it.attempts,
+  deliverAtMs: it.deliverAtMs
+})
+
+const fromWireItem = (w: WireQueueItem): LocalQueueItem => ({
+  id: w.id,
+  body: decodeQueueBody(w.bodyEncoded, w.contentType),
+  contentType: w.contentType,
+  timestampMs: w.timestampMs,
+  attempts: w.attempts,
+  deliverAtMs: w.deliverAtMs
+})
+
 export type QueueConsumerInvoker = (
   scriptName: string,
   batch: MessageBatch<unknown>,
@@ -108,43 +139,57 @@ export type RemoteQueueForwarder = (
 
 interface QueueState {
   readonly queueName: string
+  // O(1) atomic ETS cursor: `seqEts` tracks `write:<q>` and `read:<q>` monotonically!
+  // Each batch slot in `readyEts` holds an array of `LocalQueueItem`s (1 ETS op per `sendBatch`!)
   inFlight: number
   delivered: number
   retried: number
   deadLettered: number
+  flushScheduled: boolean
   flushTimer: ReturnType<typeof setTimeout> | null
   delayTimer: ReturnType<typeof setTimeout> | null
   persistTimer: ReturnType<typeof setTimeout> | null
   draining: boolean
 }
 
-const padSeq = (n: number): string => String(n).padStart(16, "0")
-
+/**
+ * High-Throughput In-Cluster Cloudflare Queues Broker:
+ *  - O(1) atomic ETS slot ring (`write:<q>` / `read:<q>`) — zero full-table scans, zero lost messages
+ *  - Zero-copy local delivery (no JSON stringify/parse on local path)
+ *  - Immediate `setImmediate` drain once `maxBatchSize` is reached
+ *  - Deterministic cluster ownership via `forwardToOwner` over `disterl`
+ *  - Per-message `ack()`/`retry()`, `ackAll()`/`retryAll()`, `delaySeconds`, Dead Letter Queue & disk persistence
+ */
 export class QueueBroker {
   private readonly queues = new Map<string, QueueState>()
   private readonly consumers = new Map<string, QueueConsumerConfig>()
-  private readonly readyEts: RawEtsTable<string, WireQueueItem>
-  private readonly delayedEts: RawEtsTable<string, WireQueueItem>
+  private readonly readyEts: RawEtsTable<string, ReadonlyArray<LocalQueueItem>>
+  private readonly delayedEts: RawEtsTable<string, LocalQueueItem>
   private readonly seqEts: RawEtsTable<string, number>
   private readonly queuesDir: string | null
   private readonly invokeConsumer: QueueConsumerInvoker
+  private readonly isRemoteOwner?: (queueName: string) => boolean
   private readonly forwardToOwner?: RemoteQueueForwarder
   private readonly onEvent?: (kind: string, summary: string, data: Record<string, unknown>) => void
+  private readonly idPrefix = crypto.randomBytes(4).toString("hex")
+  private idCounter = 0
 
   constructor(options: {
     readonly dataDir: string
     readonly invokeConsumer: QueueConsumerInvoker
+    readonly isRemoteOwner?: (queueName: string) => boolean
     readonly forwardToOwner?: RemoteQueueForwarder
     readonly onEvent?: (kind: string, summary: string, data: Record<string, unknown>) => void
-    readonly readyEts?: RawEtsTable<string, WireQueueItem>
-    readonly delayedEts?: RawEtsTable<string, WireQueueItem>
+    readonly readyEts?: RawEtsTable<string, any>
+    readonly delayedEts?: RawEtsTable<string, any>
     readonly seqEts?: RawEtsTable<string, number>
   }) {
     this.invokeConsumer = options.invokeConsumer
+    this.isRemoteOwner = options.isRemoteOwner
     this.forwardToOwner = options.forwardToOwner
     this.onEvent = options.onEvent
-    this.readyEts = options.readyEts ?? RawETS.create<string, WireQueueItem>({ type: "ordered_set" })
-    this.delayedEts = options.delayedEts ?? RawETS.create<string, WireQueueItem>({ type: "ordered_set" })
+    this.readyEts = options.readyEts ?? RawETS.create<string, ReadonlyArray<LocalQueueItem>>({ type: "set" })
+    this.delayedEts = options.delayedEts ?? RawETS.create<string, LocalQueueItem>({ type: "set" })
     this.seqEts = options.seqEts ?? RawETS.create<string, number>({ type: "set" })
     if (options.dataDir !== ":memory:") {
       this.queuesDir = path.join(options.dataDir, "queues")
@@ -153,6 +198,10 @@ export class QueueBroker {
     } else {
       this.queuesDir = null
     }
+  }
+
+  private nextMsgId(): string {
+    return `${this.idPrefix}-${++this.idCounter}`
   }
 
   private getOrCreateState(queueName: string): QueueState {
@@ -164,6 +213,7 @@ export class QueueBroker {
         delivered: 0,
         retried: 0,
         deadLettered: 0,
+        flushScheduled: false,
         flushTimer: null,
         delayTimer: null,
         persistTimer: null,
@@ -174,23 +224,55 @@ export class QueueBroker {
     return st
   }
 
-  private nextKey(queueName: string): string {
-    const seq = Number(this.seqEts.updateCounter(queueName, 1, 0))
-    return `${queueName}\0${padSeq(seq)}`
+  private pushReadyChunk(queueName: string, chunk: ReadonlyArray<LocalQueueItem>): number {
+    if (chunk.length === 0) return this.pendingCount(queueName)
+    const slot = Number(this.seqEts.updateCounter(`w:${queueName}`, 1, 0))
+    this.readyEts.set(`${queueName}:${slot}`, chunk)
+    return Number(this.seqEts.updateCounter(`p:${queueName}`, chunk.length, 0))
   }
 
-  private readyEntriesFor(queueName: string): Array<[string, WireQueueItem]> {
-    const prefix = `${queueName}\0`
-    const out: Array<[string, WireQueueItem]> = []
-    for (const [k, v] of this.readyEts.entries()) {
-      if (k.startsWith(prefix)) out.push([k, v])
+  private pendingCount(queueName: string): number {
+    return Math.max(0, Number(this.seqEts.get(`p:${queueName}`) ?? 0))
+  }
+
+  private popReadyBatch(queueName: string, maxBatch: number): Array<LocalQueueItem> {
+    const out: Array<LocalQueueItem> = []
+    let readCursor = Number(this.seqEts.get(`r:${queueName}`) ?? 0)
+    const writeCursor = Number(this.seqEts.get(`w:${queueName}`) ?? 0)
+
+    while (out.length < maxBatch && readCursor < writeCursor) {
+      const nextSlot = readCursor + 1
+      const key = `${queueName}:${nextSlot}`
+      const chunk = this.readyEts.get(key)
+      if (!chunk) {
+        // Producer incremented write counter concurrently and hasn't finished `set` yet — retry on next tick
+        break
+      }
+      if (out.length + chunk.length <= maxBatch) {
+        this.readyEts.delete(key)
+        readCursor = nextSlot
+        for (let i = 0; i < chunk.length; i++) out.push(chunk[i])
+      } else {
+        // Split chunk cleanly in-place so remaining items stay at the head
+        const take = maxBatch - out.length
+        for (let i = 0; i < take; i++) out.push(chunk[i])
+        this.readyEts.set(key, chunk.slice(take))
+        break
+      }
+    }
+
+    if (readCursor !== Number(this.seqEts.get(`r:${queueName}`) ?? 0)) {
+      this.seqEts.set(`r:${queueName}`, readCursor)
+    }
+    if (out.length > 0) {
+      this.seqEts.updateCounter(`p:${queueName}`, -out.length, 0)
     }
     return out
   }
 
-  private delayedEntriesFor(queueName: string): Array<[string, WireQueueItem]> {
+  private delayedEntriesFor(queueName: string): Array<[string, LocalQueueItem]> {
     const prefix = `${queueName}\0`
-    const out: Array<[string, WireQueueItem]> = []
+    const out: Array<[string, LocalQueueItem]> = []
     for (const [k, v] of this.delayedEts.entries()) {
       if (k.startsWith(prefix)) out.push([k, v])
     }
@@ -202,7 +284,7 @@ export class QueueBroker {
     st.persistTimer = setTimeout(() => {
       st.persistTimer = null
       this.persistQueueNow(st)
-    }, 250)
+    }, 300)
   }
 
   private persistQueueNow(st: QueueState): void {
@@ -211,8 +293,16 @@ export class QueueBroker {
       const safe = st.queueName.replace(/[^a-zA-Z0-9._-]/g, "_")
       const target = path.join(this.queuesDir, `${safe}.json`)
       const tmp = `${target}.tmp.${Date.now()}`
-      const ready = this.readyEntriesFor(st.queueName).map(([, v]) => v)
-      const delayed = this.delayedEntriesFor(st.queueName).map(([, v]) => v)
+      const readCursor = Number(this.seqEts.get(`r:${st.queueName}`) ?? 0)
+      const writeCursor = Number(this.seqEts.get(`w:${st.queueName}`) ?? 0)
+      const ready: Array<WireQueueItem> = []
+      for (let s = readCursor + 1; s <= writeCursor; s++) {
+        const chunk = this.readyEts.get(`${st.queueName}:${s}`)
+        if (chunk) {
+          for (const it of chunk) ready.push(toWireItem(it))
+        }
+      }
+      const delayed = this.delayedEntriesFor(st.queueName).map(([, v]) => toWireItem(v))
       fs.writeFileSync(tmp, JSON.stringify({ queueName: st.queueName, ready, delayed }), "utf8")
       fs.renameSync(tmp, target)
     } catch {}
@@ -228,11 +318,14 @@ export class QueueBroker {
           if (!parsed?.queueName) continue
           const qName = String(parsed.queueName)
           this.getOrCreateState(qName)
-          if (Array.isArray(parsed.ready)) {
-            for (const item of parsed.ready) this.readyEts.set(this.nextKey(qName), item)
+          if (Array.isArray(parsed.ready) && parsed.ready.length > 0) {
+            this.pushReadyChunk(qName, parsed.ready.map(fromWireItem))
           }
           if (Array.isArray(parsed.delayed)) {
-            for (const item of parsed.delayed) this.delayedEts.set(this.nextKey(qName), item)
+            for (const w of parsed.delayed) {
+              const id = Number(this.seqEts.updateCounter(`d:${qName}`, 1, 0))
+              this.delayedEts.set(`${qName}\0${id}`, fromWireItem(w))
+            }
           }
         } catch {}
       }
@@ -243,7 +336,7 @@ export class QueueBroker {
     this.consumers.set(cfg.queueName, cfg)
     const st = this.getOrCreateState(cfg.queueName)
     this.promoteDelayed(st)
-    if (this.readyEntriesFor(cfg.queueName).length > 0) {
+    if (this.pendingCount(cfg.queueName) > 0) {
       this.scheduleFlush(st)
     }
   }
@@ -260,7 +353,7 @@ export class QueueBroker {
       const consumer = this.consumers.get(name)
       out.push({
         queueName: name,
-        pending: this.readyEntriesFor(name).length,
+        pending: this.pendingCount(name),
         delayed: this.delayedEntriesFor(name).length,
         inFlight: st?.inFlight ?? 0,
         delivered: st?.delivered ?? 0,
@@ -272,55 +365,60 @@ export class QueueBroker {
     return out
   }
 
-  private readonly idPrefix = crypto.randomBytes(4).toString("hex")
-  private idCounter = 0
-
-  private nextMsgId(): string {
-    return `${this.idPrefix}-${++this.idCounter}`
-  }
-
-  private reserveSeqRange(queueName: string, count: number): number {
-    const end = Number(this.seqEts.updateCounter(queueName, count, 0))
-    return end - count + 1
-  }
-
   /**
-   * Atomic lock-free local enqueue (safe across concurrent BEAM HTTP processes).
+   * Local enqueue from remote `disterl` wire items.
    */
   enqueueLocal(queueName: string, items: ReadonlyArray<WireQueueItem>): void {
     if (items.length === 0) return
+    this.enqueueLocalDecoded(queueName, items.map(fromWireItem))
+  }
+
+  /**
+   * Zero-copy O(1) local enqueue (single atomic ETS write per batch!).
+   */
+  private enqueueLocalDecoded(queueName: string, items: ReadonlyArray<LocalQueueItem>): void {
+    if (items.length === 0) return
     const st = this.getOrCreateState(queueName)
     const now = Date.now()
-    let seq = this.reserveSeqRange(queueName, items.length)
-    let addedReady = false
+    let readyBatch: Array<LocalQueueItem> | null = null
     let addedDelayed = false
-    for (const item of items) {
-      const k = `${queueName}\0${padSeq(seq++)}`
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
       if (item.deliverAtMs <= now) {
-        this.readyEts.set(k, item)
-        addedReady = true
+        if (!readyBatch) readyBatch = []
+        readyBatch.push(item)
       } else {
-        this.delayedEts.set(k, item)
+        const dSeq = Number(this.seqEts.updateCounter(`d:${queueName}`, 1, 0))
+        this.delayedEts.set(`${queueName}\0${dSeq}`, item)
         addedDelayed = true
       }
     }
+
+    if (readyBatch) {
+      const pending = this.pushReadyChunk(queueName, readyBatch)
+      this.scheduleFlush(st, pending)
+    }
+    if (addedDelayed) {
+      this.scheduleDelayTimer(st)
+    }
     this.schedulePersist(st)
-    if (addedDelayed) this.scheduleDelayTimer(st)
-    if (addedReady) this.scheduleFlush(st)
   }
 
-  async enqueue(queueName: string, items: ReadonlyArray<WireQueueItem>): Promise<void> {
-    if (items.length === 0) return
-    if (this.forwardToOwner) {
-      const forwarded = await this.forwardToOwner(queueName, items)
-      if (forwarded) return
+  enqueue(queueName: string, items: ReadonlyArray<LocalQueueItem>): Promise<void> {
+    if (items.length === 0) return Promise.resolve()
+    if (this.forwardToOwner && (!this.isRemoteOwner || this.isRemoteOwner(queueName))) {
+      return this.forwardToOwner(queueName, items.map(toWireItem)).then((forwarded) => {
+        if (!forwarded) this.enqueueLocalDecoded(queueName, items)
+      })
     }
-    this.enqueueLocal(queueName, items)
+    this.enqueueLocalDecoded(queueName, items)
+    return Promise.resolve()
   }
 
   createProducerBinding<Body = unknown>(queueName: string): CloudflareQueue<Body> {
     return {
-      send: async (message: Body, options?: QueueSendOptions): Promise<void> => {
+      send: (message: Body, options?: QueueSendOptions): Promise<void> => {
         const contentType: QueueContentType =
           options?.contentType ??
           (message instanceof Uint8Array || message instanceof ArrayBuffer
@@ -329,25 +427,26 @@ export class QueueBroker {
             ? "text"
             : "json")
         const now = Date.now()
-        const delayMs = Math.max(0, Number(options?.delaySeconds ?? 0)) * 1000
-        const item: WireQueueItem = {
-          id: this.nextMsgId(),
-          bodyEncoded: encodeQueueBody(message, contentType),
-          contentType,
-          timestampMs: now,
-          attempts: 0,
-          deliverAtMs: now + delayMs
-        }
-        await this.enqueue(queueName, [item])
+        const delayMs = options?.delaySeconds ? Math.max(0, Number(options.delaySeconds)) * 1000 : 0
+        return this.enqueue(queueName, [
+          {
+            id: this.nextMsgId(),
+            body: message,
+            contentType,
+            timestampMs: now,
+            attempts: 0,
+            deliverAtMs: now + delayMs
+          }
+        ])
       },
 
-      sendBatch: async (
+      sendBatch: (
         messages: Iterable<MessageSendRequest<Body>>,
         options?: QueueSendBatchOptions
       ): Promise<void> => {
         const now = Date.now()
-        const defaultDelaySec = Math.max(0, Number(options?.delaySeconds ?? 0))
-        const items: Array<WireQueueItem> = []
+        const defaultDelayMs = options?.delaySeconds ? Math.max(0, Number(options.delaySeconds)) * 1000 : 0
+        const items: Array<LocalQueueItem> = []
         for (const req of messages) {
           const contentType: QueueContentType =
             req.contentType ??
@@ -356,19 +455,18 @@ export class QueueBroker {
               : typeof req.body === "string"
               ? "text"
               : "json")
-          const delaySec = req.delaySeconds !== undefined ? Math.max(0, Number(req.delaySeconds)) : defaultDelaySec
+          const delayMs =
+            req.delaySeconds !== undefined ? Math.max(0, Number(req.delaySeconds)) * 1000 : defaultDelayMs
           items.push({
             id: this.nextMsgId(),
-            bodyEncoded: encodeQueueBody(req.body, contentType),
+            body: req.body,
             contentType,
             timestampMs: now,
             attempts: 0,
-            deliverAtMs: now + delaySec * 1000
+            deliverAtMs: now + delayMs
           })
         }
-        if (items.length > 0) {
-          await this.enqueue(queueName, items)
-        }
+        return items.length > 0 ? this.enqueue(queueName, items) : Promise.resolve()
       }
     }
   }
@@ -377,17 +475,17 @@ export class QueueBroker {
     const delayed = this.delayedEntriesFor(st.queueName)
     if (delayed.length === 0) return
     const now = Date.now()
-    let promoted = false
+    const ready: Array<LocalQueueItem> = []
     for (const [k, item] of delayed) {
       if (item.deliverAtMs <= now) {
         this.delayedEts.delete(k)
-        this.readyEts.set(this.nextKey(st.queueName), item)
-        promoted = true
+        ready.push(item)
       }
     }
-    if (promoted) {
+    if (ready.length > 0) {
+      const pending = this.pushReadyChunk(st.queueName, ready)
       this.schedulePersist(st)
-      this.scheduleFlush(st)
+      this.scheduleFlush(st, pending)
     }
     this.scheduleDelayTimer(st)
   }
@@ -403,46 +501,46 @@ export class QueueBroker {
     for (const [, item] of delayed) {
       if (item.deliverAtMs < nextAt) nextAt = item.deliverAtMs
     }
-    const waitMs = Math.max(10, nextAt - Date.now())
+    const waitMs = Math.max(5, nextAt - Date.now())
     st.delayTimer = setTimeout(() => {
       st.delayTimer = null
       this.promoteDelayed(st)
     }, waitMs)
   }
 
-  private scheduleFlush(st: QueueState): void {
+  private scheduleFlush(st: QueueState, knownPending?: number): void {
     const consumer = this.consumers.get(st.queueName)
     if (!consumer) return
-    if (st.flushTimer !== null) return
-    // Always dispatch asynchronously so producer `send()`/`sendBatch()` never blocks on consumer execution,
-    // and coalesce rapid bursts cleanly into full `maxBatchSize` batches!
-    const timeoutMs =
-      consumer.maxBatchTimeoutSec !== undefined
-        ? Math.max(2, Math.min(consumer.maxBatchTimeoutSec * 1000, 15))
-        : 5
-    st.flushTimer = setTimeout(() => {
-      st.flushTimer = null
-      void this.drainNextBatch(st)
-    }, timeoutMs)
-  }
+    if (st.draining) return
 
-  private popBatchFromEts(st: QueueState, maxBatch: number): Array<WireQueueItem> {
-    const entries = this.readyEntriesFor(st.queueName)
-    if (entries.length === 0) return []
-    const take = entries.slice(0, maxBatch)
-    const out: Array<WireQueueItem> = []
-    for (const [k, item] of take) {
-      this.readyEts.delete(k)
-      out.push(item)
+    const maxBatch = Math.max(1, consumer.maxBatchSize ?? 10)
+    const pending = knownPending ?? this.pendingCount(st.queueName)
+
+    if (pending >= maxBatch) {
+      if (st.flushTimer !== null) {
+        clearTimeout(st.flushTimer)
+        st.flushTimer = null
+      }
+      if (!st.flushScheduled) {
+        st.flushScheduled = true
+        setImmediate(() => {
+          st.flushScheduled = false
+          void this.drainNextBatch(st)
+        })
+      }
+      return
     }
-    return out
+
+    if (st.flushTimer === null && !st.flushScheduled && pending > 0) {
+      st.flushTimer = setTimeout(() => {
+        st.flushTimer = null
+        void this.drainNextBatch(st)
+      }, 2)
+    }
   }
 
   private async drainNextBatch(st: QueueState): Promise<void> {
-    if (st.draining) {
-      this.scheduleFlush(st)
-      return
-    }
+    if (st.draining) return
     const consumer = this.consumers.get(st.queueName)
     if (!consumer) return
 
@@ -450,10 +548,9 @@ export class QueueBroker {
     try {
       while (true) {
         const maxBatch = Math.max(1, consumer.maxBatchSize ?? 10)
-        const slice = this.popBatchFromEts(st, maxBatch)
+        const slice = this.popReadyBatch(st.queueName, maxBatch)
         if (slice.length === 0) break
         st.inFlight += slice.length
-        this.schedulePersist(st)
 
         const decisions = new Map<string, { readonly action: "ack" | "retry"; readonly delaySeconds?: number }>()
         const batchState: {
@@ -465,7 +562,7 @@ export class QueueBroker {
           return {
             id: item.id,
             timestamp: new Date(item.timestampMs),
-            body: decodeQueueBody(item.bodyEncoded, item.contentType),
+            body: item.body,
             attempts,
             ack() {
               decisions.set(item.id, { action: "ack" })
@@ -510,9 +607,11 @@ export class QueueBroker {
         const maxRetries = Math.max(0, consumer.maxRetries ?? 3)
         const defaultRetryDelaySec = Math.max(0, consumer.retryDelaySec ?? 0)
         const now = Date.now()
-        const dlqItems: Array<WireQueueItem> = []
-
+        const retryReady: Array<LocalQueueItem> = []
+        const dlqItems: Array<LocalQueueItem> = []
+        let addedDelayed = false
         const batchAction = batchState.action
+
         for (let i = 0; i < slice.length; i++) {
           const item = slice[i]
           const nextAttempts = item.attempts + 1
@@ -525,11 +624,7 @@ export class QueueBroker {
             if (nextAttempts > maxRetries) {
               st.deadLettered++
               if (consumer.deadLetterQueue) {
-                dlqItems.push({
-                  ...item,
-                  attempts: 0,
-                  deliverAtMs: now
-                })
+                dlqItems.push({ ...item, attempts: 0, deliverAtMs: now })
               }
             } else {
               st.retried++
@@ -537,15 +632,17 @@ export class QueueBroker {
                 dec?.delaySeconds ??
                 (batchAction?.action === "retryAll" ? batchAction.delaySeconds : undefined) ??
                 defaultRetryDelaySec
-              const retriedItem: WireQueueItem = {
+              const retriedItem: LocalQueueItem = {
                 ...item,
                 attempts: nextAttempts,
                 deliverAtMs: now + Math.max(0, delaySec) * 1000
               }
               if (retriedItem.deliverAtMs <= now) {
-                this.readyEts.set(this.nextKey(st.queueName), retriedItem)
+                retryReady.push(retriedItem)
               } else {
-                this.delayedEts.set(this.nextKey(st.queueName), retriedItem)
+                const dSeq = Number(this.seqEts.updateCounter(`d:${st.queueName}`, 1, 0))
+                this.delayedEts.set(`${st.queueName}\0${dSeq}`, retriedItem)
+                addedDelayed = true
               }
             }
           } else {
@@ -553,8 +650,11 @@ export class QueueBroker {
           }
         }
 
+        if (retryReady.length > 0) {
+          this.pushReadyChunk(st.queueName, retryReady)
+        }
+        if (addedDelayed) this.scheduleDelayTimer(st)
         this.schedulePersist(st)
-        if (this.delayedEntriesFor(st.queueName).length > 0) this.scheduleDelayTimer(st)
 
         if (dlqItems.length > 0 && consumer.deadLetterQueue) {
           await this.enqueue(consumer.deadLetterQueue, dlqItems)
@@ -573,8 +673,9 @@ export class QueueBroker {
       }
     } finally {
       st.draining = false
-      if (this.readyEntriesFor(st.queueName).length > 0) {
-        this.scheduleFlush(st)
+      const remaining = this.pendingCount(st.queueName)
+      if (remaining > 0) {
+        this.scheduleFlush(st, remaining)
       }
     }
   }

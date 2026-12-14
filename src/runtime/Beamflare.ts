@@ -677,6 +677,11 @@ export const start = (
         const recEnv = scriptEnvs.get(scriptName) ?? env
         await rec.queueHandler(batch, recEnv, ctx)
       },
+      isRemoteOwner: (queueName) => {
+        const liveNodes = getLiveClusterNodes()
+        if (liveNodes.length <= 1) return false
+        return ownerFor("queue", queueName, liveNodes) !== selfNode
+      },
       forwardToOwner: async (queueName, items) => {
         const liveNodes = getLiveClusterNodes()
         if (liveNodes.length <= 1) return false
@@ -692,7 +697,9 @@ export const start = (
         return true
       },
       onEvent: (kind, summary, data) => {
-        eventBus.emit(kind as any, summary, data)
+        if (eventBus.hasActiveWatchers()) {
+          eventBus.emit(kind as any, summary, data)
+        }
       }
     })
 
@@ -1638,10 +1645,12 @@ export const start = (
               promMetrics.recordHttp(scriptName, method, status, durationMs)
             },
             matchStaticAsset: (scriptName, request) => {
+              if (!assetsStore.getScriptBundle(scriptName)) return null
               const pathname = new URL(request.url).pathname
               if (assetsStore.shouldRunWorkerFirst(scriptName, pathname)) return null
               return assetsStore.matchAsset(scriptName, request, { allowNotFoundFallback: false })
             },
+            hasTailConsumers: (scriptName) => (deployedScripts.get(scriptName)?.tailConsumers.length ?? 0) > 0,
             dispatchTailConsumers,
             wranglerCallbacks,
             apiToken: config.apiToken ?? process.env.BEAMFLARE_API_TOKEN,
