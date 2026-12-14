@@ -1372,14 +1372,7 @@ export const start = (
       objectName?: string
     ): Promise<Record<string, unknown>> => {
       const id = new BeamflareDurableObjectId(objectIdHex, objectName)
-      const actorName = await getOrSpawnLocalActor(bindingName, id)
-      const data = await Effect.runPromise(
-        GenServer.call<Record<string, unknown>, DoActorCall, Error>(
-          actorName,
-          { _tag: "Inspect" },
-          { timeout: "15 seconds" }
-        )
-      )
+      const data = await callLocalFast<Record<string, unknown>>(bindingName, id, { _tag: "Inspect" })
       return { ...data, ownerNode: selfNode }
     }
 
@@ -1389,14 +1382,7 @@ export const start = (
       objectName?: string
     ): Promise<Record<string, unknown>> => {
       const id = new BeamflareDurableObjectId(objectIdHex, objectName)
-      const actorName = await getOrSpawnLocalActor(bindingName, id)
-      const data = await Effect.runPromise(
-        GenServer.call<Record<string, unknown>, DoActorCall, Error>(
-          actorName,
-          { _tag: "TriggerAlarm" },
-          { timeout: "15 seconds" }
-        )
-      )
+      const data = await callLocalFast<Record<string, unknown>>(bindingName, id, { _tag: "TriggerAlarm" })
       return { ...data, bindingName, id: objectIdHex, ownerNode: selfNode }
     }
 
