@@ -10,3 +10,5 @@ dist/
 *.sqlite-shm
 *.sqlite-wal
 erl_crash.dump
+
+.wrangler/
