@@ -16,6 +16,7 @@ export interface RemoteDeployPayload {
   readonly deploymentId: string
   readonly mainModule: string
   readonly entryModAtom: string
+  readonly needsIsolatePool?: boolean
   readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
   readonly doBindingSpecs: ReadonlyArray<{ readonly name: string; readonly className: string }>
   readonly extraBindings?: ReadonlyArray<any>

@@ -595,6 +595,7 @@ export const start = (
       deploymentId: record.deploymentId,
       mainModule: record.mainModule,
       entryModAtom: record.entryModAtom,
+      needsIsolatePool: record.needsIsolatePool,
       beamFiles: record.beamFiles.length > 0 ? record.beamFiles : readBeamFilesFromDir(record.beamDir),
       doBindingSpecs: record.durableObjects.map((d) => ({ name: d.name, className: d.className })),
       extraBindings: record.extraBindings,
@@ -626,6 +627,7 @@ export const start = (
           deploymentId: payload.deploymentId,
           mainModule: payload.mainModule,
           entryModAtom: payload.entryModAtom,
+          needsIsolatePool: payload.needsIsolatePool,
           beamFileNames: payload.beamFiles.map((f) => f.name),
           doBindingSpecs: payload.doBindingSpecs,
           extraBindings: payload.extraBindings ?? [],
@@ -959,7 +961,11 @@ export const start = (
         etag: payload.etag,
         deploymentId: payload.deploymentId,
         mainModule: payload.mainModule,
-        worker: wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel, payload.entryModAtom),
+        worker: wrapWorkerWithIsolatedOtel(
+          baseWorker,
+          isolatedOtel,
+          payload.needsIsolatePool ? payload.entryModAtom : undefined
+        ),
         scheduledHandler,
         tailHandler,
         queueHandler,
@@ -970,6 +976,7 @@ export const start = (
         beamDir: stageBeamDir,
         beamFiles: retainInRam ? payload.beamFiles : [],
         entryModAtom: payload.entryModAtom,
+        needsIsolatePool: payload.needsIsolatePool,
         deployedAt
       })
       if (persist) {
@@ -1068,6 +1075,7 @@ export const start = (
             deploymentId: manifest.deploymentId,
             mainModule: manifest.mainModule,
             entryModAtom: manifest.entryModAtom,
+            needsIsolatePool: manifest.needsIsolatePool,
             beamFiles,
             doBindingSpecs: manifest.doBindingSpecs ?? [],
             extraBindings: manifest.extraBindings ?? [],

@@ -61,6 +61,7 @@ export interface DeployedScriptRecord {
   readonly beamDir: string
   readonly beamFiles: ReadonlyArray<{ readonly name: string; readonly bytesBase64: string }>
   readonly entryModAtom: string
+  readonly needsIsolatePool?: boolean
   readonly deployedAt: number
 }
 
@@ -260,15 +261,33 @@ export const wrapWorkerWithIsolatedOtel = (
     POOL_ISO_ETS !== null
 
   if (!canPool) {
+    // Zero-overhead synchronous fast path for standard multicore-safe Workers (D1, Queues,
+    // Hono, Astro, Next.js, NodeWarden, R2-Explorer): avoids an extra async_spawn per request!
     return {
       ...worker,
-      fetch: async (request: Request, env: any, ctx: any) => {
+      fetch: (request: Request, env: any, ctx: any): Promise<Response> | Response => {
         const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-        if (prev !== otelRegistry) (globalThis as any)[OTEL_GLOBAL_SYM] = otelRegistry
+        if (prev === otelRegistry) return worker.fetch(request, env, ctx)
+        ;(globalThis as any)[OTEL_GLOBAL_SYM] = otelRegistry
         try {
-          return await worker.fetch(request, env, ctx)
-        } finally {
-          if (prev !== otelRegistry) (globalThis as any)[OTEL_GLOBAL_SYM] = prev
+          const out = worker.fetch(request, env, ctx)
+          if (out && typeof (out as any).then === "function") {
+            return (out as Promise<Response>).then(
+              (res) => {
+                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+                return res
+              },
+              (err) => {
+                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+                throw err
+              }
+            )
+          }
+          ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+          return out
+        } catch (err) {
+          ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+          throw err
         }
       }
     }
@@ -432,6 +451,7 @@ const compileAndLoadUploadedWorker = async (options: {
 
   const mainModuleName: string = options.metadata.main_module || "index.js"
   const rewrittenNames = new Set<string>()
+  let needsIsolatePool = process.env.BEAMFLARE_ISOLATE_POOL === "1"
 
   for (const part of options.moduleParts) {
     const fileName = part.filename || part.name
@@ -446,6 +466,14 @@ const compileAndLoadUploadedWorker = async (options: {
       fileName.endsWith(".cjs")
     ) {
       let code = part.data.toString("utf8")
+      // Auto-detect frameworks that mutate single-threaded module-level scratch globals
+      // synchronously per request (Zod v4 `_zodDesc`, Svelte 5 `ssr_context`).
+      if (
+        !needsIsolatePool &&
+        (code.includes("_zodDesc") || code.includes("ssr_context") || code.includes("lifecycle_outside_component"))
+      ) {
+        needsIsolatePool = true
+      }
       // Rewrite `cloudflare:workers` (including minified `from"cloudflare:workers"`!) to our local shim
       const relDepth = path.dirname(fileName) === "." ? "./" : "../".repeat(path.dirname(fileName).split("/").length)
       code = code
@@ -578,7 +606,11 @@ const compileAndLoadUploadedWorker = async (options: {
             )
           }
         }
-  const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel, entryModAtom)
+  const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(
+    baseWorker,
+    isolatedOtel,
+    needsIsolatePool ? entryModAtom : undefined
+  )
 
   const durableObjects: Array<DurableObjectBindingConfig> = []
   const extraBindings: Array<ExtraBindingSpec> = []
@@ -728,6 +760,7 @@ const compileAndLoadUploadedWorker = async (options: {
     beamDir,
     beamFiles,
     entryModAtom,
+    needsIsolatePool,
     deployedAt: Date.now()
   }
 }
