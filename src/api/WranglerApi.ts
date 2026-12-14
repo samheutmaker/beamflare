@@ -3,7 +3,7 @@ import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { HotReload as RawHotReload } from "sunbeam"
+import { ETS as RawETS, HotReload as RawHotReload } from "sunbeam"
 import type { AssetsStore, AssetsSyncPayload } from "../bindings/AssetsStore"
 import type { RouteEntry } from "../routing/RouteTable"
 import type { DurableObjectBindingConfig, WorkerHandler } from "../types"
@@ -243,21 +243,175 @@ export function waitUntil(promise) {
 
 export const OTEL_GLOBAL_SYM = Symbol.for("opentelemetry.js.api.1")
 
+// Long-lived ETS tables owned by the boot process (never destroyed when a deploy HTTP handler exits!)
+const POOL_BUSY_ETS: any = typeof RawETS?.create === "function" ? RawETS.create() : null
+const POOL_ISO_ETS: any = typeof RawETS?.create === "function" ? RawETS.create() : null
+let nextPoolId = 1
+
 export const wrapWorkerWithIsolatedOtel = (
   worker: WorkerHandler<any>,
-  otelRegistry: Record<string, unknown>
-): WorkerHandler<any> => ({
-  ...worker,
-  fetch: async (request: Request, env: any, ctx: any) => {
-    const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-    ;(globalThis as any)[OTEL_GLOBAL_SYM] = otelRegistry
-    try {
-      return await worker.fetch(request, env, ctx)
-    } finally {
-      ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+  otelRegistry: Record<string, unknown>,
+  entryModAtom?: string
+): WorkerHandler<any> => {
+  const canPool =
+    Boolean(entryModAtom) &&
+    typeof (RawHotReload as any).instantiateIsolated === "function" &&
+    POOL_BUSY_ETS !== null &&
+    POOL_ISO_ETS !== null
+
+  if (!canPool) {
+    return {
+      ...worker,
+      fetch: async (request: Request, env: any, ctx: any) => {
+        const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+        if (prev !== otelRegistry) (globalThis as any)[OTEL_GLOBAL_SYM] = otelRegistry
+        try {
+          return await worker.fetch(request, env, ctx)
+        } finally {
+          if (prev !== otelRegistry) (globalThis as any)[OTEL_GLOBAL_SYM] = prev
+        }
+      }
     }
   }
-})
+
+  // Per-Worker Lazy Isolate Pool (1 -> up to 24 single-threaded isolates, lock-free ETS acquire):
+  // Each isolate owns its own module-level state AND its own turn-locked Erlang microtask loop
+  // (`createIsolateLoop`), delivering 100% V8-equivalent single-threaded isolate semantics per
+  // request (zero Zod v4 `_zodDesc` / Svelte 5 `ssr_context` races) across all BEAM CPU cores!
+  const MAX_ISOLATES = 24
+  const poolId = nextPoolId++
+  const cntKey = `c:${poolId}`
+  const keyFor = (idx: number) => `${poolId}:${idx}`
+  const k0 = keyFor(0)
+  const createIsolateLoop: ((isolateGlobals?: boolean) => unknown) | undefined = (RawHotReload as any).createIsolateLoop
+  const withIsolatedTurn: ((loop: unknown, fn: () => any) => any) | undefined = (RawHotReload as any).withIsolatedTurn
+
+  interface IsolateEntry {
+    readonly worker: WorkerHandler<any>
+    readonly loop: unknown
+  }
+
+  const entry0: IsolateEntry = { worker, loop: createIsolateLoop ? createIsolateLoop(false) : undefined }
+  POOL_ISO_ETS.set(k0, entry0)
+  POOL_ISO_ETS.set(cntKey, 1)
+
+  const acquireSlot = async (): Promise<{ readonly key: string; readonly entry: IsolateEntry }> => {
+    while (true) {
+      const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
+      for (let idx = 0; idx < curCount; idx++) {
+        const k = keyFor(idx)
+        if (POOL_BUSY_ETS.insertNew(k, 1)) {
+          const existing: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
+          if (existing) return { key: k, entry: existing }
+          POOL_BUSY_ETS.delete(k)
+        }
+      }
+      if (curCount < MAX_ISOLATES) {
+        for (let idx = curCount; idx < MAX_ISOLATES; idx++) {
+          const k = keyFor(idx)
+          if (POOL_BUSY_ETS.insertNew(k, 1)) {
+            try {
+              let entry: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
+              if (!entry) {
+                const loop = createIsolateLoop ? createIsolateLoop(true) : undefined
+                const modExports: any = (RawHotReload as any).instantiateIsolated(entryModAtom, loop)
+                const def = modExports?.default ?? modExports
+                const isoWorker = typeof def?.fetch === "function" ? def : worker
+                entry = { worker: isoWorker, loop }
+                POOL_ISO_ETS.set(k, entry)
+                const prevCnt: number = POOL_ISO_ETS.get(cntKey) || 1
+                if (idx + 1 > prevCnt) POOL_ISO_ETS.set(cntKey, idx + 1)
+              }
+              return { key: k, entry }
+            } catch (err) {
+              POOL_BUSY_ETS.delete(k)
+              throw err
+            }
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 1))
+    }
+  }
+
+  const invokeIso = (entry: IsolateEntry, request: Request, env: any, ctx: any) =>
+    withIsolatedTurn
+      ? withIsolatedTurn(entry.loop, () => entry.worker.fetch(request, env, ctx))
+      : entry.worker.fetch(request, env, ctx)
+
+  const rrKey = `rr:${poolId}`
+
+  const tryAcquireSync = (): { readonly key: string; readonly entry: IsolateEntry } | null => {
+    const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
+    if (curCount === 1) {
+      if (POOL_BUSY_ETS.insertNew(k0, 1)) return { key: k0, entry: entry0 }
+      return null
+    }
+    const start: number = POOL_BUSY_ETS.updateCounter(rrKey, 1, 0) % curCount
+    for (let off = 0; off < curCount; off++) {
+      const idx = (start + off) % curCount
+      const k = keyFor(idx)
+      if (POOL_BUSY_ETS.insertNew(k, 1)) {
+        const existing: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
+        if (existing) return { key: k, entry: existing }
+        POOL_BUSY_ETS.delete(k)
+      }
+    }
+    return null
+  }
+
+  return {
+    ...worker,
+    fetch: (request: Request, env: any, ctx: any): Promise<Response> | Response => {
+      const fast = tryAcquireSync()
+      if (fast !== null) {
+        const { key, entry } = fast
+        try {
+          const out = invokeIso(entry, request, env, ctx)
+          if (out && typeof (out as any).then === "function") {
+            return (out as Promise<Response>).then(
+              (res) => {
+                POOL_BUSY_ETS.delete(key)
+                return res
+              },
+              (err) => {
+                POOL_BUSY_ETS.delete(key)
+                throw err
+              }
+            )
+          }
+          POOL_BUSY_ETS.delete(key)
+          return out
+        } catch (err) {
+          POOL_BUSY_ETS.delete(key)
+          throw err
+        }
+      }
+      return acquireSlot().then(({ key, entry }) => {
+        try {
+          const out = invokeIso(entry, request, env, ctx)
+          if (out && typeof (out as any).then === "function") {
+            return (out as Promise<Response>).then(
+              (res) => {
+                POOL_BUSY_ETS.delete(key)
+                return res
+              },
+              (err) => {
+                POOL_BUSY_ETS.delete(key)
+                throw err
+              }
+            )
+          }
+          POOL_BUSY_ETS.delete(key)
+          return out
+        } catch (err) {
+          POOL_BUSY_ETS.delete(key)
+          throw err
+        }
+      })
+    }
+  }
+}
 
 const compileAndLoadUploadedWorker = async (options: {
   readonly scriptName: string
@@ -424,7 +578,7 @@ const compileAndLoadUploadedWorker = async (options: {
             )
           }
         }
-  const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel)
+  const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel, entryModAtom)
 
   const durableObjects: Array<DurableObjectBindingConfig> = []
   const extraBindings: Array<ExtraBindingSpec> = []

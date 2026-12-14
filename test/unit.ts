@@ -183,6 +183,10 @@ const tests: ReadonlyArray<readonly [string, Effect.Effect<void, any, never>]> =
           const chatMsg = yield* Effect.promise(() => bobGotChatP)
           assert.equal(chatMsg.message, "hello from beamflare!")
 
+          // Upstream chat.mjs calls `this.broadcast(dataStr)` BEFORE `await this.storage.put(key, dataStr)`;
+          // yield briefly so the post-broadcast SQLite write commits before Carol queries backlog.
+          yield* Effect.sleep("10 millis")
+
           // 4. Connect a 3rd client (Carol) -> receives persisted chat backlog from storage.list()!
           const carol = yield* Effect.promise(() => connectWebSocket(wsUrl, { "CF-Connecting-IP": "10.0.0.3" }))
           const carolGotBacklogP = waitForMessage(carol, (m) => m.name === "Alice" && m.message === "hello from beamflare!")

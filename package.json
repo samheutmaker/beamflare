@@ -17,6 +17,8 @@
     "test": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/unit.ts",
     "test:spec": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/cf-spec-compat.ts",
     "test:conformance": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/wintertc-conformance.ts",
+    "test:gaps": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/gaps-bench.mjs --beamflare-only --strict",
+    "bench:gaps": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/gaps-bench.mjs",
     "profile": "node test/profile-app.mjs",
     "test:security": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime sunbeam test/security-edge.ts",
     "test:cluster": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/cluster-e2e.mjs",
@@ -43,6 +45,8 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^5.9.0"
+    "svelte": "^5.61.0",
+    "typescript": "^5.9.0",
+    "zod": "^4.6.7"
   }
 }

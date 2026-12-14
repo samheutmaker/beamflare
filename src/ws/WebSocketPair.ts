@@ -1,4 +1,4 @@
-import type net from "node:net"
+import net from "node:net"
 import { createCachesGlobal } from "../bindings/CloudflareBindings"
 import type { CFWebSocket } from "../types"
 import {
@@ -11,6 +11,11 @@ import {
   OPCODE_PONG,
   OPCODE_TEXT
 } from "./rfc6455"
+
+const fastWsSendFrame: ((sock: any, opcode: number, payload: any) => boolean) | undefined =
+  (net as any).__wsSendFrame
+const fastWsParseFrames: ((pending: any, chunk: any) => [Array<[number, any]>, any]) | undefined =
+  (net as any).__wsParseFrames
 
 export class BeamflareWebSocket implements CFWebSocket {
   static readonly CONNECTING = 0
@@ -70,15 +75,21 @@ export class BeamflareWebSocket implements CFWebSocket {
     if (typeof (socket as any).setNoDelay === "function") {
       try { (socket as any).setNoDelay(true) } catch {}
     }
-    const decoder = new FrameDecoder()
     const peer = this.peer!
+    const fallbackDecoder = fastWsParseFrames ? null : new FrameDecoder()
+    let pendingRaw: any = ""
 
-    // Outgoing from DO server -> peer (client end) -> TCP socket
-    this.socketSink = (msg, isBinary) => {
-      if (socket.destroyed) throw new Error("WebSocket is closed")
-      const payload = typeof msg === "string" ? Buffer.from(msg, "utf8") : msg
-      socket.write(encodeFrame(isBinary ? OPCODE_BINARY : OPCODE_TEXT, payload, false))
-    }
+    // Outgoing from DO server -> peer (client end) -> TCP socket (1-call C-NIF ws_frame_encode + direct writer!)
+    this.socketSink = fastWsSendFrame
+      ? (msg, isBinary) => {
+          if (socket.destroyed) throw new Error("WebSocket is closed")
+          fastWsSendFrame(socket, isBinary ? OPCODE_BINARY : OPCODE_TEXT, msg)
+        }
+      : (msg, isBinary) => {
+          if (socket.destroyed) throw new Error("WebSocket is closed")
+          const payload = typeof msg === "string" ? Buffer.from(msg, "utf8") : msg
+          socket.write(encodeFrame(isBinary ? OPCODE_BINARY : OPCODE_TEXT, payload, false))
+        }
     this.socketClose = (code, reason) => {
       if (!socket.destroyed) {
         try {
@@ -95,30 +106,45 @@ export class BeamflareWebSocket implements CFWebSocket {
       else this.socketSink(Buffer.from(m), true)
     }
 
+    const handleFrame = (opcode: number, payload: any) => {
+      if (opcode === OPCODE_TEXT) {
+        peer.deliverMessage(typeof payload === "string" ? payload : payload.toString("utf8"))
+      } else if (opcode === OPCODE_BINARY) {
+        const buf: Buffer = payload
+        const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer
+        peer.deliverMessage(ab)
+      } else if (opcode === OPCODE_PING) {
+        if (!socket.destroyed) {
+          if (fastWsSendFrame) fastWsSendFrame(socket, OPCODE_PONG, payload)
+          else socket.write(encodeFrame(OPCODE_PONG, payload, false))
+        }
+      } else if (opcode === OPCODE_CLOSE) {
+        const buf: Buffer = payload
+        const code = buf.length >= 2 ? buf.readUInt16BE(0) : 1000
+        const reason = buf.length > 2 ? buf.subarray(2).toString("utf8") : ""
+        this.readyState = 3
+        peer.deliverClose(code, reason, true)
+        if (!socket.destroyed) {
+          try {
+            socket.write(encodeCloseFrame(code, reason, false))
+            socket.end()
+          } catch {}
+        }
+      }
+    }
+
     const processChunk = (chunk: Buffer) => {
       try {
-        for (const frame of decoder.push(chunk)) {
-          if (frame.opcode === OPCODE_TEXT) {
-            peer.deliverMessage(frame.payload.toString("utf8"))
-          } else if (frame.opcode === OPCODE_BINARY) {
-            const ab = frame.payload.buffer.slice(
-              frame.payload.byteOffset,
-              frame.payload.byteOffset + frame.payload.byteLength
-            ) as ArrayBuffer
-            peer.deliverMessage(ab)
-          } else if (frame.opcode === OPCODE_PING) {
-            if (!socket.destroyed) socket.write(encodeFrame(OPCODE_PONG, frame.payload, false))
-          } else if (frame.opcode === OPCODE_CLOSE) {
-            const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1000
-            const reason = frame.payload.length > 2 ? frame.payload.subarray(2).toString("utf8") : ""
-            this.readyState = 3
-            peer.deliverClose(code, reason, true)
-            if (!socket.destroyed) {
-              try {
-                socket.write(encodeCloseFrame(code, reason, false))
-                socket.end()
-              } catch {}
-            }
+        if (fastWsParseFrames) {
+          const parsed = fastWsParseFrames(pendingRaw, chunk)
+          const frames = parsed[0]
+          pendingRaw = parsed[1]
+          for (let i = 0; i < frames.length; i++) {
+            handleFrame(frames[i][0], frames[i][1])
+          }
+        } else {
+          for (const frame of fallbackDecoder!.push(chunk)) {
+            handleFrame(frame.opcode, frame.payload)
           }
         }
       } catch {
@@ -279,6 +305,13 @@ export const installCloudflareGlobals = (): void => {
   }
   if (typeof (globalThis as any).self === "undefined") {
     ;(globalThis as any).self = globalThis
+  }
+  if (typeof (globalThis as any).navigator === "undefined") {
+    ;(globalThis as any).navigator = {
+      userAgent: "Cloudflare-Workers",
+      language: "en-US",
+      languages: ["en-US"]
+    }
   }
   if (typeof (globalThis as any).caches === "undefined") {
     ;(globalThis as any).caches = createCachesGlobal()

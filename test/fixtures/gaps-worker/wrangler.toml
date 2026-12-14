@@ -1,0 +1,16 @@
+name = "gaps-bench-worker"
+main = "worker.ts"
+compatibility_date = "2025-07-12"
+compatibility_flags = ["nodejs_compat"]
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "gaps-bench-bucket"
+
+[[durable_objects.bindings]]
+name = "CHAT_ROOM"
+class_name = "ChatRoomDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRoomDO"]

@@ -959,7 +959,7 @@ export const start = (
         etag: payload.etag,
         deploymentId: payload.deploymentId,
         mainModule: payload.mainModule,
-        worker: wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel),
+        worker: wrapWorkerWithIsolatedOtel(baseWorker, isolatedOtel, payload.entryModAtom),
         scheduledHandler,
         tailHandler,
         queueHandler,
