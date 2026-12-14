@@ -742,7 +742,9 @@ export const start = (
           return createRateLimitBinding(spec.limit ?? 300, spec.period ?? 60)
         case "analytics_engine":
           return createAnalyticsEngineBinding(spec.dataset ?? spec.name, (dataset, point) => {
-            eventBus.emit("analytics_point", `analytics[${dataset}]`, { dataset, ...point })
+            if (eventBus.hasActiveWatchers()) {
+              eventBus.emit("analytics_point", `analytics[${dataset}]`, { dataset, ...point })
+            }
           })
         case "service":
           return createServiceBinding(spec.service ?? spec.name, (svcName) => {
