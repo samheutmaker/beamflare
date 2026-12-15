@@ -372,42 +372,108 @@ export const wrapWorkerWithIsolatedOtel = (
   POOL_ISO_ETS.set(k0, entry0)
   POOL_ISO_ETS.set(cntKey, 1)
 
-  const acquireSlot = async (): Promise<{ readonly key: string; readonly entry: IsolateEntry }> => {
-    while (true) {
-      const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
-      for (let idx = 0; idx < curCount; idx++) {
-        const k = keyFor(idx)
-        if (POOL_BUSY_ETS.insertNew(k, 1)) {
-          const existing: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
-          if (existing) return { key: k, entry: existing }
-          POOL_BUSY_ETS.delete(k)
+  const wTailKey = `wt:${poolId}`
+  const wHeadKey = `wh:${poolId}`
+  const waiterKey = (seq: number) => `w:${poolId}:${seq}`
+
+  const releaseSlot = (key: string, entry: IsolateEntry): void => {
+    const tail: number = POOL_BUSY_ETS.get(wTailKey) || 0
+    if (tail > 0) {
+      const startHead: number = POOL_BUSY_ETS.get(wHeadKey) || 1
+      for (let seq = startHead; seq <= tail; seq++) {
+        const resolver = POOL_BUSY_ETS.take(waiterKey(seq)) as
+          | ((slot: { readonly key: string; readonly entry: IsolateEntry }) => void)
+          | undefined
+        if (resolver !== undefined) {
+          POOL_BUSY_ETS.set(wHeadKey, seq + 1)
+          resolver({ key, entry })
+          return
         }
       }
-      if (curCount < MAX_ISOLATES) {
-        for (let idx = curCount; idx < MAX_ISOLATES; idx++) {
-          const k = keyFor(idx)
-          if (POOL_BUSY_ETS.insertNew(k, 1)) {
-            try {
-              let entry: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
-              if (!entry) {
-                const loop = createIsolateLoop ? createIsolateLoop(true) : undefined
-                const modExports: any = (RawHotReload as any).instantiateIsolated(entryModAtom, loop)
-                const def = modExports?.default ?? modExports
-                const isoWorker = typeof def?.fetch === "function" ? def : worker
-                entry = { worker: isoWorker, loop }
-                POOL_ISO_ETS.set(k, entry)
-                const prevCnt: number = POOL_ISO_ETS.get(cntKey) || 1
-                if (idx + 1 > prevCnt) POOL_ISO_ETS.set(cntKey, idx + 1)
-              }
-              return { key: k, entry }
-            } catch (err) {
-              POOL_BUSY_ETS.delete(k)
-              throw err
+      if (startHead <= tail) {
+        POOL_BUSY_ETS.set(wHeadKey, tail + 1)
+      }
+    }
+    POOL_BUSY_ETS.delete(key)
+  }
+
+  const tryAcquireOrGrowSync = (): { readonly key: string; readonly entry: IsolateEntry } | null => {
+    const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
+    for (let idx = 0; idx < curCount; idx++) {
+      const k = keyFor(idx)
+      if (POOL_BUSY_ETS.insertNew(k, 1)) {
+        const existing: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
+        if (existing) return { key: k, entry: existing }
+        POOL_BUSY_ETS.delete(k)
+      }
+    }
+    if (curCount < MAX_ISOLATES) {
+      for (let idx = curCount; idx < MAX_ISOLATES; idx++) {
+        const k = keyFor(idx)
+        if (POOL_BUSY_ETS.insertNew(k, 1)) {
+          try {
+            let entry: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
+            if (!entry) {
+              const loop = createIsolateLoop ? createIsolateLoop(true) : undefined
+              const modExports: any = (RawHotReload as any).instantiateIsolated(entryModAtom, loop)
+              const def = modExports?.default ?? modExports
+              const isoWorker = typeof def?.fetch === "function" ? def : worker
+              entry = { worker: isoWorker, loop }
+              POOL_ISO_ETS.set(k, entry)
+              const prevCnt: number = POOL_ISO_ETS.get(cntKey) || 1
+              if (idx + 1 > prevCnt) POOL_ISO_ETS.set(cntKey, idx + 1)
             }
+            return { key: k, entry }
+          } catch (err) {
+            POOL_BUSY_ETS.delete(k)
+            throw err
           }
         }
       }
-      await new Promise((r) => setTimeout(r, 1))
+    }
+    return null
+  }
+
+  const acquireSlot = async (): Promise<{ readonly key: string; readonly entry: IsolateEntry }> => {
+    while (true) {
+      const immediate = tryAcquireOrGrowSync()
+      if (immediate !== null) return immediate
+      const slot = await new Promise<{ readonly key: string; readonly entry: IsolateEntry } | null>((resolve) => {
+        let settled = false
+        const finish = (val: { readonly key: string; readonly entry: IsolateEntry } | null) => {
+          if (settled) return
+          settled = true
+          resolve(val)
+        }
+        const seq: number = POOL_BUSY_ETS.updateCounter(wTailKey, 1, 0)
+        const wk = waiterKey(seq)
+        const wrappedResolve = (s: { readonly key: string; readonly entry: IsolateEntry }) => {
+          if (settled) {
+            releaseSlot(s.key, s.entry)
+            return
+          }
+          clearTimeout(fallbackTimer)
+          finish(s)
+        }
+        const fallbackTimer = setTimeout(() => {
+          if (!settled && POOL_BUSY_ETS.take(wk) !== undefined) {
+            finish(null)
+          }
+        }, 2)
+        POOL_BUSY_ETS.set(wk, wrappedResolve)
+        // Dekker re-check: if a slot was released concurrently before our waiter was visible,
+        // claim it atomically and retract our waiter entry immediately.
+        const raced = tryAcquireOrGrowSync()
+        if (raced !== null) {
+          if (POOL_BUSY_ETS.take(wk) !== undefined) {
+            clearTimeout(fallbackTimer)
+            finish(raced)
+          } else {
+            releaseSlot(raced.key, raced.entry)
+          }
+        }
+      })
+      if (slot !== null) return slot
     }
   }
 
@@ -448,44 +514,32 @@ export const wrapWorkerWithIsolatedOtel = (
           if (out && typeof (out as any).then === "function") {
             return (out as Promise<Response>).then(
               (res) => {
-                POOL_BUSY_ETS.delete(key)
+                releaseSlot(key, entry)
                 return res
               },
               (err) => {
-                POOL_BUSY_ETS.delete(key)
+                releaseSlot(key, entry)
                 throw err
               }
             )
           }
-          POOL_BUSY_ETS.delete(key)
+          releaseSlot(key, entry)
           return out
         } catch (err) {
-          POOL_BUSY_ETS.delete(key)
+          releaseSlot(key, entry)
           throw err
         }
       }
-      return acquireSlot().then(({ key, entry }) => {
+      // Run queued requests inside a dedicated async process so `invokeIso` executes
+      // across parallel BEAM cores on wakeup instead of serializing on sunbeam_event_loop!
+      return (async () => {
+        const { key, entry } = await acquireSlot()
         try {
-          const out = invokeIso(entry, request, env, ctx)
-          if (out && typeof (out as any).then === "function") {
-            return (out as Promise<Response>).then(
-              (res) => {
-                POOL_BUSY_ETS.delete(key)
-                return res
-              },
-              (err) => {
-                POOL_BUSY_ETS.delete(key)
-                throw err
-              }
-            )
-          }
-          POOL_BUSY_ETS.delete(key)
-          return out
-        } catch (err) {
-          POOL_BUSY_ETS.delete(key)
-          throw err
+          return await invokeIso(entry, request, env, ctx)
+        } finally {
+          releaseSlot(key, entry)
         }
-      })
+      })()
     }
   }
 }
