@@ -83,21 +83,222 @@ export const createAnalyticsEngineBinding = (
 }
 
 // ===========================================================================
-// 3. Cloudflare Service Binding (`services`: `{ binding, service }`)
+// 3. Cloudflare Service Binding (`services`: `{ binding, service, entrypoint? }`)
+//    Supports Fetcher `.fetch()` AND Worker-to-Worker `WorkerEntrypoint` RPC
+//    (default + named entrypoints via `entrypoint`, class instances with strict
+//    callee env isolation, `RpcTarget` return values, `ctx.waitUntil` tracking).
 // ===========================================================================
 
 export interface CloudflareServiceBinding {
   fetch(requestOrUrl: Request | URL | string, init?: RequestInit): Promise<Response>
+  [methodName: string]: any
+}
+
+export interface ServiceBindingTarget {
+  readonly worker: WorkerHandler<any>
+  readonly env: Record<string, unknown>
+  readonly entrypoints?: Record<string, any>
+  readonly otelRegistry?: Record<string, unknown>
+}
+
+const SERVICE_OTEL_GLOBAL_SYM = Symbol.for("opentelemetry.js.api.1")
+const SERVICE_DISPOSE_SYM: symbol =
+  typeof (Symbol as any).dispose === "symbol" ? (Symbol as any).dispose : Symbol.for("Symbol.dispose")
+
+const runWithServiceOtel = <T>(registry: Record<string, unknown> | undefined, fn: () => T): T => {
+  if (!registry) return fn()
+  const prev = (globalThis as any)[SERVICE_OTEL_GLOBAL_SYM]
+  if (prev === registry) return fn()
+  ;(globalThis as any)[SERVICE_OTEL_GLOBAL_SYM] = registry
+  try {
+    const out = fn()
+    if (out && typeof (out as any).then === "function") {
+      return Promise.resolve(out).finally(() => {
+        ;(globalThis as any)[SERVICE_OTEL_GLOBAL_SYM] = prev
+      }) as any
+    }
+    ;(globalThis as any)[SERVICE_OTEL_GLOBAL_SYM] = prev
+    return out
+  } catch (err) {
+    ;(globalThis as any)[SERVICE_OTEL_GLOBAL_SYM] = prev
+    throw err
+  }
+}
+
+const makeRpcExecutionContext = (): {
+  readonly ctx: ExecutionContext
+  readonly drain: () => Promise<void>
+} => {
+  const pending: Array<Promise<unknown>> = []
+  const ctx: ExecutionContext & { props?: Record<string, unknown> } = {
+    waitUntil(promise: Promise<unknown>) {
+      const p = Promise.resolve(promise)
+      pending.push(p)
+      p.catch(() => {})
+    },
+    passThroughOnException() {},
+    props: {}
+  }
+  const drain = async (): Promise<void> => {
+    if (pending.length === 0) return
+    const batch = pending.splice(0, pending.length)
+    await Promise.allSettled(batch)
+  }
+  return { ctx, drain }
+}
+
+const BUILTIN_OBJECT_PROTOS = new Set([
+  "Array",
+  "Object",
+  "Date",
+  "Map",
+  "Set",
+  "WeakMap",
+  "WeakSet",
+  "RegExp",
+  "Error",
+  "Promise",
+  "URL",
+  "URLSearchParams",
+  "Headers",
+  "Request",
+  "Response",
+  "ArrayBuffer",
+  "Uint8Array"
+])
+
+const isRpcTargetLike = (val: any): boolean => {
+  if (!val || (typeof val !== "object" && typeof val !== "function")) return false
+  if (Array.isArray(val)) return false
+  try {
+    let cur = Object.getPrototypeOf(val)
+    while (cur && cur !== Object.prototype) {
+      const ctorName = cur.constructor?.name
+      if (ctorName === "RpcTarget") return true
+      if (ctorName && BUILTIN_OBJECT_PROTOS.has(ctorName)) return false
+      cur = Object.getPrototypeOf(cur)
+    }
+    const proto = Object.getPrototypeOf(val)
+    if (proto === null || proto === Object.prototype) {
+      for (const key of Reflect.ownKeys(val)) {
+        if (typeof key === "string" && key !== "constructor" && typeof val[key] === "function") return true
+      }
+      return false
+    }
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      if (key !== "constructor" && typeof val[key] === "function") return true
+    }
+  } catch {}
+  return false
+}
+
+const wrapRpcTargetResult = (
+  val: any,
+  otelRegistry: Record<string, unknown> | undefined
+): any => {
+  if (!isRpcTargetLike(val)) return val
+  try {
+    if (typeof val[SERVICE_DISPOSE_SYM] !== "function") {
+      Object.defineProperty(val, SERVICE_DISPOSE_SYM, {
+        value: () => {},
+        configurable: true,
+        writable: true,
+        enumerable: false
+      })
+    }
+  } catch {}
+  return new Proxy(val, {
+    get(target, prop, receiver) {
+      if (prop === SERVICE_DISPOSE_SYM) {
+        const own = Reflect.get(target, prop, target)
+        if (typeof own === "function") return own.bind(target)
+        return () => {}
+      }
+      if (prop === "then" || prop === "catch" || prop === "finally") {
+        const own = Reflect.get(target, prop, target)
+        return own === undefined ? undefined : own
+      }
+      if (typeof prop === "symbol") return Reflect.get(target, prop, target)
+      const value = Reflect.get(target, prop, target)
+      if (typeof value === "function") {
+        return (...args: any[]) => {
+          const out = runWithServiceOtel(otelRegistry, () => value.apply(target, args))
+          if (out && typeof (out as any).then === "function") {
+            return Promise.resolve(out).then((res) => wrapRpcTargetResult(res, otelRegistry))
+          }
+          return wrapRpcTargetResult(out, otelRegistry)
+        }
+      }
+      return value
+    },
+    has(target, prop) {
+      if (prop === SERVICE_DISPOSE_SYM) return true
+      return Reflect.has(target, prop)
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop)
+      if (desc) return desc
+      if (prop === SERVICE_DISPOSE_SYM) {
+        return { configurable: true, enumerable: false, writable: true, value: () => {} }
+      }
+      return undefined
+    }
+  })
+}
+
+const resolveServiceEntrypoint = (
+  target: ServiceBindingTarget,
+  entrypointName?: string
+): any => {
+  const name = entrypointName ?? "default"
+  if (
+    target.entrypoints &&
+    Object.prototype.hasOwnProperty.call(target.entrypoints, name)
+  ) {
+    return target.entrypoints[name]
+  }
+  if (name === "default") return target.entrypoints?.default ?? target.worker
+  return undefined
+}
+
+const invokeEntrypointFetch = async (
+  entrypoint: any,
+  req: Request,
+  env: Record<string, unknown>,
+  ctx: ExecutionContext
+): Promise<Response> => {
+  if (typeof entrypoint === "function") {
+    const inst = new entrypoint(ctx, env)
+    if (typeof inst?.fetch === "function") return await inst.fetch(req)
+    if (typeof entrypoint.prototype?.fetch === "function") return await entrypoint.prototype.fetch.call(inst, req)
+  } else if (entrypoint && typeof entrypoint === "object") {
+    if (typeof entrypoint.fetch === "function") return await entrypoint.fetch(req, env, ctx)
+  }
+  throw new Error("The RPC receiver does not implement the method \"fetch\".")
 }
 
 export const createServiceBinding = (
   serviceName: string,
-  resolveService: (name: string) => {
-    readonly worker: WorkerHandler<any>
-    readonly env: Record<string, unknown>
-  } | undefined
-): CloudflareServiceBinding => ({
-  async fetch(requestOrUrl: Request | URL | string, init?: RequestInit): Promise<Response> {
+  resolveService: (name: string) => ServiceBindingTarget | undefined,
+  entrypointName?: string
+): CloudflareServiceBinding => {
+  const normalizeRequest = (
+    requestOrUrl: Request | URL | string,
+    init?: RequestInit
+  ): Request =>
+    requestOrUrl instanceof Request
+      ? init
+        ? new Request(requestOrUrl, init)
+        : requestOrUrl
+      : new Request(
+          requestOrUrl instanceof URL ? requestOrUrl.toString() : String(requestOrUrl),
+          init
+        )
+
+  const fetchImpl = async (
+    requestOrUrl: Request | URL | string,
+    init?: RequestInit
+  ): Promise<Response> => {
     const target = resolveService(serviceName)
     if (!target) {
       return new Response(
@@ -105,22 +306,99 @@ export const createServiceBinding = (
         { status: 503, headers: { "content-type": "application/json" } }
       )
     }
-    const req =
-      requestOrUrl instanceof Request
-        ? init
-          ? new Request(requestOrUrl, init)
-          : requestOrUrl
-        : new Request(requestOrUrl instanceof URL ? requestOrUrl.toString() : requestOrUrl, init)
-    const ctx: ExecutionContext = {
-      waitUntil(p) {
-        p.catch(() => {})
-      },
-      passThroughOnException() {}
+    const req = normalizeRequest(requestOrUrl, init)
+    const { ctx } = makeRpcExecutionContext()
+    if (!entrypointName) {
+      return await runWithServiceOtel(target.otelRegistry, () => target.worker.fetch(req, target.env, ctx))
     }
-    return await target.worker.fetch(req, target.env, ctx)
+    const entrypoint = resolveServiceEntrypoint(target, entrypointName)
+    if (entrypoint === undefined) {
+      return new Response(
+        JSON.stringify({
+          error: `Entrypoint '${entrypointName}' not found on service '${serviceName}'`
+        }),
+        { status: 500, headers: { "content-type": "application/json" } }
+      )
+    }
+    return await runWithServiceOtel(target.otelRegistry, () =>
+      invokeEntrypointFetch(entrypoint, req, target.env, ctx)
+    )
   }
-})
 
+  const invokeMethod = async (methodName: string, args: Array<any>): Promise<unknown> => {
+    const target = resolveService(serviceName)
+    if (!target) {
+      throw new Error(`Service binding '${serviceName}' is not deployed on this beamflare cluster`)
+    }
+    const entrypoint = resolveServiceEntrypoint(target, entrypointName)
+    if (entrypoint === undefined) {
+      throw new Error(
+        entrypointName
+          ? `Entrypoint '${entrypointName}' not found on service '${serviceName}'`
+          : `Service '${serviceName}' does not expose a default entrypoint`
+      )
+    }
+    return await runWithServiceOtel(target.otelRegistry, async () => {
+      if (typeof entrypoint === "function") {
+        const { ctx, drain } = makeRpcExecutionContext()
+        const inst = new entrypoint(ctx, target.env)
+        const fn = inst?.[methodName]
+        if (typeof fn !== "function") {
+          throw new Error(`The RPC receiver does not implement the method "${methodName}".`)
+        }
+        const result = await fn.apply(inst, args)
+        await drain()
+        return wrapRpcTargetResult(result, target.otelRegistry)
+      }
+      if (entrypoint && typeof entrypoint === "object" && typeof entrypoint[methodName] === "function") {
+        const { drain } = makeRpcExecutionContext()
+        const result = await entrypoint[methodName](...args)
+        await drain()
+        return wrapRpcTargetResult(result, target.otelRegistry)
+      }
+      throw new Error(`The RPC receiver does not implement the method "${methodName}".`)
+    })
+  }
+
+  const nonRpcProps = new Set([
+    "then",
+    "catch",
+    "finally",
+    "toString",
+    "toJSON",
+    "valueOf",
+    "constructor",
+    "inspect",
+    "toLocaleString",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "__proto__",
+    "$$typeof"
+  ])
+
+  const base: Record<string, any> = { fetch: fetchImpl }
+
+  return new Proxy(base, {
+    get(target, prop) {
+      if (typeof prop === "symbol") return undefined
+      if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop]
+      if (nonRpcProps.has(prop)) return undefined
+      return (...args: Array<any>) => invokeMethod(prop, args)
+    },
+    has(target, prop) {
+      if (typeof prop === "symbol") return false
+      if (Object.prototype.hasOwnProperty.call(target, prop)) return true
+      return !nonRpcProps.has(prop)
+    },
+    ownKeys(target) {
+      return Reflect.ownKeys(target)
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      return Reflect.getOwnPropertyDescriptor(target, prop)
+    }
+  }) as CloudflareServiceBinding
+}
 // ===========================================================================
 // 4. Cloudflare Workers KV Namespace (`kv_namespaces`)
 //    Cluster-replicated via QuePaxa + DETS + ETS when in QuePaxa mode,

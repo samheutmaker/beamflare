@@ -8,6 +8,8 @@ import {
   HotReload as RawHotReload
 } from "sunbeam"
 import {
+  collectWorkerEntrypoints,
+  createDefaultExportRuntime,
   disposeWorkerPool,
   OTEL_GLOBAL_SYM,
   wrapWorkerWithIsolatedOtel,
@@ -775,11 +777,20 @@ export const start = (
             }
           })
         case "service":
-          return createServiceBinding(spec.service ?? spec.name, (svcName) => {
-            const target = deployedScripts.get(svcName)
-            if (!target) return undefined
-            return { worker: target.worker, env: scriptEnvs.get(svcName) ?? env }
-          })
+          return createServiceBinding(
+            spec.service ?? spec.name,
+            (svcName) => {
+              const target = deployedScripts.get(svcName)
+              if (!target) return undefined
+              return {
+                worker: target.worker,
+                env: scriptEnvs.get(svcName) ?? env,
+                entrypoints: target.entrypoints,
+                otelRegistry: target.otelRegistry
+              }
+            },
+            spec.entrypoint
+          )
         case "version_metadata":
           return { id: instanceNonce, tag: "", timestamp: new Date().toISOString() }
         case "kv_namespace":
@@ -945,69 +956,16 @@ export const start = (
         }
       }
       const rawDefault = modExports.default
-      const baseWorker =
-        typeof rawDefault?.fetch === "function"
-          ? rawDefault
-          : {
-              fetch: async (request: Request, reqEnv: any, ctx: any) => {
-                const url = new URL(request.url)
-                if (url.pathname === "/__tail" && typeof rawDefault?.tail === "function") {
-                  const events = request.method === "POST" ? await request.json() : []
-                  await rawDefault.tail(events, reqEnv, ctx)
-                  return new Response(JSON.stringify({ ok: true, handler: "tail" }), {
-                    status: 200,
-                    headers: { "content-type": "application/json" }
-                  })
-                }
-                if (url.pathname === "/__scheduled" && typeof rawDefault?.scheduled === "function") {
-                  await rawDefault.scheduled({ scheduledTime: Date.now(), cron: "" }, reqEnv, ctx)
-                  return new Response(JSON.stringify({ ok: true, handler: "scheduled" }), {
-                    status: 200,
-                    headers: { "content-type": "application/json" }
-                  })
-                }
-                return new Response(JSON.stringify({ ok: true, script: payload.scriptName }), {
-                  status: 200,
-                  headers: { "content-type": "application/json" }
-                })
-              }
-            }
-      const scheduledHandler =
-        typeof rawDefault?.scheduled === "function"
-          ? async (controller: any, reqEnv: any, ctx: any) => {
-              const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-              ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
-              try {
-                return await rawDefault.scheduled(controller, reqEnv, ctx)
-              } finally {
-                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
-              }
-            }
-          : undefined
-      const tailHandler =
-        typeof rawDefault?.tail === "function"
-          ? async (events: ReadonlyArray<any>, reqEnv: any, ctx: any) => {
-              const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-              ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
-              try {
-                return await rawDefault.tail(events, reqEnv, ctx)
-              } finally {
-                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
-              }
-            }
-          : undefined
-      const queueHandler =
-        typeof rawDefault?.queue === "function"
-          ? async (batch: any, reqEnv: any, ctx: any) => {
-              const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-              ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
-              try {
-                return await rawDefault.queue(batch, reqEnv, ctx)
-              } finally {
-                ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
-              }
-            }
-          : undefined
+      const defaultRuntime = createDefaultExportRuntime(rawDefault, payload.scriptName, isolatedOtel)
+      const baseWorker = defaultRuntime.baseWorker
+      const scheduledHandler = defaultRuntime.scheduledHandler
+      const tailHandler = defaultRuntime.tailHandler
+      const queueHandler = defaultRuntime.queueHandler
+      const entrypoints = collectWorkerEntrypoints(
+        modExports,
+        rawDefault,
+        new Set([...durableObjects.map((d) => d.className), ...Object.keys(workflowClasses)])
+      )
       // Release large in-memory base64 .beam strings once staged on disk (loaded lazily for peer sync)
       const retainInRam = !stageBeamDir || !fs.existsSync(stageBeamDir)
       await activateDeployedRecord({
@@ -1029,6 +987,8 @@ export const start = (
         tailConsumers: payload.tailConsumers ?? [],
         durableObjects,
         extraBindings: (payload.extraBindings ?? []) as ReadonlyArray<ExtraBindingSpec>,
+        entrypoints,
+        otelRegistry: isolatedOtel,
         vars: payload.vars,
         beamDir: stageBeamDir,
         beamFiles: retainInRam ? payload.beamFiles : [],
@@ -1730,10 +1690,7 @@ export const start = (
               promMetrics.recordHttp(scriptName, method, status, durationMs)
             },
             matchStaticAsset: (scriptName, request) => {
-              if (!assetsStore.getScriptBundle(scriptName)) return null
-              const pathname = new URL(request.url).pathname
-              if (assetsStore.shouldRunWorkerFirst(scriptName, pathname)) return null
-              return assetsStore.matchAsset(scriptName, request, { allowNotFoundFallback: false })
+              return assetsStore.tryServe(scriptName, request)
             },
             hasTailConsumers: (scriptName) => (deployedScripts.get(scriptName)?.tailConsumers.length ?? 0) > 0,
             dispatchTailConsumers,

@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { ETS as RawETS, HotReload as RawHotReload } from "sunbeam"
-import type { AssetsStore, AssetsSyncPayload } from "../bindings/AssetsStore"
+import type { AssetsConfig, AssetsStore, AssetsSyncPayload } from "../bindings/AssetsStore"
 import type { RouteEntry } from "../routing/RouteTable"
 import type { DurableObjectBindingConfig, WorkerHandler } from "../types"
 
@@ -33,6 +33,7 @@ export interface ExtraBindingSpec {
   readonly period?: number
   readonly dataset?: string
   readonly service?: string
+  readonly entrypoint?: string
   readonly namespaceId?: string
   readonly bucketName?: string
   readonly hyperdriveId?: string
@@ -61,6 +62,8 @@ export interface DeployedScriptRecord {
   readonly tailConsumers: ReadonlyArray<string>
   readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
   readonly extraBindings: ReadonlyArray<ExtraBindingSpec>
+  readonly entrypoints?: Record<string, any>
+  readonly otelRegistry?: Record<string, unknown>
   readonly assets?: AssetsSyncPayload
   readonly vars: Record<string, unknown>
   readonly beamDir: string
@@ -308,6 +311,223 @@ const parsePrewarmIsolates = (maxIsolates: number): number => {
   const parsed = Number.parseInt(raw, 10)
   if (!Number.isFinite(parsed) || parsed <= 0) return 0
   return Math.min(parsed, maxIsolates)
+}
+
+// ===========================================================================
+// Worker Default Export Runtime (plain object OR WorkerEntrypoint subclass)
+// + Named Entrypoints collection for Worker-to-Worker RPC
+// ===========================================================================
+
+const workerProtoChainHasBase = (val: any, baseName: string): boolean => {
+  if (typeof val !== "function") return false
+  let cur = val.prototype
+  while (cur && cur !== Object.prototype) {
+    if (cur.constructor?.name === baseName) return true
+    cur = Object.getPrototypeOf(cur)
+  }
+  return false
+}
+
+export const collectWorkerEntrypoints = (
+  modExports: Record<string, any>,
+  rawDefault: any,
+  excludedNames?: ReadonlySet<string>
+): Record<string, any> => {
+  const out: Record<string, any> = {}
+  if (typeof rawDefault === "function" || (rawDefault && typeof rawDefault === "object")) {
+    out.default = rawDefault
+  }
+  for (const [name, val] of Object.entries(modExports ?? {})) {
+    if (name === "default" || excludedNames?.has(name)) continue
+    if (typeof val !== "function") continue
+    const proto = val.prototype
+    if (!proto || typeof proto !== "object") continue
+    if (workerProtoChainHasBase(val, "DurableObject") || workerProtoChainHasBase(val, "WorkflowEntrypoint")) {
+      continue
+    }
+    const isWorkerEntrypoint = workerProtoChainHasBase(val, "WorkerEntrypoint")
+    let hasMethods = false
+    let cur = proto
+    while (cur && cur !== Object.prototype) {
+      for (const k of Object.getOwnPropertyNames(cur)) {
+        if (k !== "constructor" && typeof (cur as any)[k] === "function") {
+          hasMethods = true
+          break
+        }
+      }
+      if (hasMethods) break
+      cur = Object.getPrototypeOf(cur)
+    }
+    if (isWorkerEntrypoint || hasMethods) {
+      out[name] = val
+    }
+  }
+  return out
+}
+
+export const createDefaultExportRuntime = (
+  rawDefault: any,
+  scriptName: string,
+  isolatedOtel: Record<string, unknown>
+): {
+  readonly baseWorker: WorkerHandler<any>
+  readonly scheduledHandler?: (
+    controller: { readonly scheduledTime: number; readonly cron: string; noRetry(): void },
+    env: any,
+    ctx: any
+  ) => Promise<void> | void
+  readonly tailHandler?: (events: ReadonlyArray<any>, env: any, ctx: any) => Promise<void> | void
+  readonly queueHandler?: (batch: any, env: any, ctx: any) => Promise<void> | void
+} => {
+  const isClass = typeof rawDefault === "function"
+  const proto = isClass ? rawDefault.prototype : null
+  const protoHas = (name: string): boolean => isClass && !!proto && typeof (proto as any)[name] === "function"
+  const objHas = (name: string): boolean => !isClass && !!rawDefault && typeof rawDefault[name] === "function"
+  const hasFetch = isClass ? protoHas("fetch") : objHas("fetch")
+  const hasScheduled = isClass ? protoHas("scheduled") : objHas("scheduled")
+  const hasTail = isClass ? protoHas("tail") : objHas("tail")
+  const hasQueue = isClass ? protoHas("queue") : objHas("queue")
+
+  let classHasPrototypeMethod = false
+  if (isClass && proto) {
+    let cur = proto
+    while (cur && cur !== Object.prototype && !classHasPrototypeMethod) {
+      for (const k of Object.getOwnPropertyNames(cur)) {
+        if (k !== "constructor" && typeof (cur as any)[k] === "function") {
+          classHasPrototypeMethod = true
+          break
+        }
+      }
+      cur = Object.getPrototypeOf(cur)
+    }
+  }
+  const validDefault = isClass
+    ? classHasPrototypeMethod || workerProtoChainHasBase(rawDefault, "WorkerEntrypoint")
+    : hasFetch || hasTail || hasScheduled || hasQueue
+  if (!rawDefault || !validDefault) {
+    throw new Error(
+      `Deployed script '${scriptName}' default export must implement fetch, tail, scheduled, or queue`
+    )
+  }
+
+  const runWithOtel = (fn: () => any): any => {
+    const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
+    ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
+    try {
+      const out = fn()
+      if (out && typeof (out as any).then === "function") {
+        return Promise.resolve(out).finally(() => {
+          ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+        })
+      }
+      ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+      return out
+    } catch (err) {
+      ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
+      throw err
+    }
+  }
+
+  let baseWorker: WorkerHandler<any>
+  if (isClass) {
+    baseWorker = {
+      fetch: (request: Request, env: any, ctx: any) => {
+        if (hasFetch) {
+          return new rawDefault(ctx, env).fetch(request)
+        }
+        return (async () => {
+          const url = new URL(request.url)
+          if (url.pathname === "/__tail" && hasTail) {
+            const events = request.method === "POST" ? await request.json() : []
+            const inst = new rawDefault(ctx, env)
+            await inst.tail(events)
+            return new Response(JSON.stringify({ ok: true, handler: "tail" }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            })
+          }
+          if (url.pathname === "/__scheduled" && hasScheduled) {
+            const inst = new rawDefault(ctx, env)
+            await inst.scheduled({ scheduledTime: Date.now(), cron: "", noRetry() {} })
+            return new Response(JSON.stringify({ ok: true, handler: "scheduled" }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            })
+          }
+          const inst = new rawDefault(ctx, env)
+          const methods = new Set<string>()
+          let cur = proto
+          while (cur && cur !== Object.prototype) {
+            for (const k of Object.getOwnPropertyNames(cur)) {
+              if (k !== "constructor" && typeof (cur as any)[k] === "function") methods.add(k)
+            }
+            cur = Object.getPrototypeOf(cur)
+          }
+          return new Response(
+            JSON.stringify({ ok: true, script: scriptName, handlers: [...methods] }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          )
+        })()
+      }
+    }
+  } else if (hasFetch) {
+    baseWorker = rawDefault
+  } else {
+    baseWorker = {
+      fetch: async (request: Request, env: any, ctx: any) => {
+        const url = new URL(request.url)
+        if (url.pathname === "/__tail" && typeof rawDefault.tail === "function") {
+          const events = request.method === "POST" ? await request.json() : []
+          await rawDefault.tail(events, env, ctx)
+          return new Response(JSON.stringify({ ok: true, handler: "tail" }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          })
+        }
+        if (url.pathname === "/__scheduled" && typeof rawDefault.scheduled === "function") {
+          await rawDefault.scheduled({ scheduledTime: Date.now(), cron: "" }, env, ctx)
+          return new Response(JSON.stringify({ ok: true, handler: "scheduled" }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          })
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            script: scriptName,
+            handlers: Object.keys(rawDefault).filter((k) => typeof rawDefault[k] === "function")
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+      }
+    }
+  }
+
+  const scheduledHandler = hasScheduled
+    ? async (controller: any, env: any, ctx: any) => {
+        return runWithOtel(() =>
+          isClass ? new rawDefault(ctx, env).scheduled(controller) : rawDefault.scheduled(controller, env, ctx)
+        )
+      }
+    : undefined
+
+  const tailHandler = hasTail
+    ? async (events: ReadonlyArray<any>, env: any, ctx: any) => {
+        return runWithOtel(() =>
+          isClass ? new rawDefault(ctx, env).tail(events) : rawDefault.tail(events, env, ctx)
+        )
+      }
+    : undefined
+
+  const queueHandler = hasQueue
+    ? async (batch: any, env: any, ctx: any) => {
+        return runWithOtel(() =>
+          isClass ? new rawDefault(ctx, env).queue(batch) : rawDefault.queue(batch, env, ctx)
+        )
+      }
+    : undefined
+
+  return { baseWorker, scheduledHandler, tailHandler, queueHandler }
 }
 
 // Long-lived ETS tables owned by the boot process (never destroyed when a deploy HTTP handler exits!)
@@ -903,48 +1123,8 @@ const compileAndLoadUploadedWorker = async (options: {
     }
   }
   const rawDefault = modExports.default
-  if (
-    !rawDefault ||
-    (typeof rawDefault.fetch !== "function" &&
-      typeof rawDefault.tail !== "function" &&
-      typeof rawDefault.scheduled !== "function" &&
-      typeof rawDefault.queue !== "function")
-  ) {
-    throw new Error(
-      `Deployed script '${options.scriptName}' default export must implement fetch, tail, scheduled, or queue`
-    )
-  }
-  const baseWorker: WorkerHandler<any> =
-    typeof rawDefault.fetch === "function"
-      ? rawDefault
-      : {
-          fetch: async (request: Request, env: any, ctx: any) => {
-            const url = new URL(request.url)
-            if (url.pathname === "/__tail" && typeof rawDefault.tail === "function") {
-              const events = request.method === "POST" ? await request.json() : []
-              await rawDefault.tail(events, env, ctx)
-              return new Response(JSON.stringify({ ok: true, handler: "tail" }), {
-                status: 200,
-                headers: { "content-type": "application/json" }
-              })
-            }
-            if (url.pathname === "/__scheduled" && typeof rawDefault.scheduled === "function") {
-              await rawDefault.scheduled({ scheduledTime: Date.now(), cron: "" }, env, ctx)
-              return new Response(JSON.stringify({ ok: true, handler: "scheduled" }), {
-                status: 200,
-                headers: { "content-type": "application/json" }
-              })
-            }
-            return new Response(
-              JSON.stringify({
-                ok: true,
-                script: options.scriptName,
-                handlers: Object.keys(rawDefault).filter((k) => typeof rawDefault[k] === "function")
-              }),
-              { status: 200, headers: { "content-type": "application/json" } }
-            )
-          }
-        }
+  const defaultRuntime = createDefaultExportRuntime(rawDefault, options.scriptName, isolatedOtel)
+  const baseWorker: WorkerHandler<any> = defaultRuntime.baseWorker
   const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(
     baseWorker,
     isolatedOtel,
@@ -997,7 +1177,8 @@ const compileAndLoadUploadedWorker = async (options: {
       extraBindings.push({
         type: "service",
         name: b.name,
-        service: String(b.service ?? b.name)
+        service: String(b.service ?? b.name),
+        entrypoint: b.entrypoint ? String(b.entrypoint) : undefined
       })
     } else if (b.type === "version_metadata" && b.name) {
       extraBindings.push({
@@ -1064,44 +1245,14 @@ const compileAndLoadUploadedWorker = async (options: {
         .filter((s: unknown): s is string => typeof s === "string" && s.length > 0)
     : []
 
-  const scheduledHandler =
-    typeof rawDefault.scheduled === "function"
-      ? async (controller: any, env: any, ctx: any) => {
-          const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-          ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
-          try {
-            return await rawDefault.scheduled(controller, env, ctx)
-          } finally {
-            ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
-          }
-        }
-      : undefined
-
-  const tailHandler =
-    typeof rawDefault.tail === "function"
-      ? async (events: ReadonlyArray<any>, env: any, ctx: any) => {
-          const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-          ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
-          try {
-            return await rawDefault.tail(events, env, ctx)
-          } finally {
-            ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
-          }
-        }
-      : undefined
-
-  const queueHandler =
-    typeof rawDefault.queue === "function"
-      ? async (batch: any, env: any, ctx: any) => {
-          const prev = (globalThis as any)[OTEL_GLOBAL_SYM]
-          ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
-          try {
-            return await rawDefault.queue(batch, env, ctx)
-          } finally {
-            ;(globalThis as any)[OTEL_GLOBAL_SYM] = prev
-          }
-        }
-      : undefined
+  const scheduledHandler = defaultRuntime.scheduledHandler
+  const tailHandler = defaultRuntime.tailHandler
+  const queueHandler = defaultRuntime.queueHandler
+  const entrypoints = collectWorkerEntrypoints(
+    modExports,
+    rawDefault,
+    new Set([...durableObjects.map((d) => d.className), ...Object.keys(workflowClasses)])
+  )
 
   return {
     scriptName: options.scriptName,
@@ -1117,6 +1268,8 @@ const compileAndLoadUploadedWorker = async (options: {
     tailConsumers,
     durableObjects,
     extraBindings,
+    entrypoints,
+    otelRegistry: isolatedOtel,
     vars,
     beamDir,
     beamFiles,
@@ -1683,9 +1836,24 @@ export const handleWranglerApiRequest = async (
 
       let assetsSync: AssetsSyncPayload | undefined
       if (metadata?.assets?.jwt && callbacks.assetsStore) {
+        const assetMeta = metadata.assets
+        const rawAssetConfig = assetMeta.config && typeof assetMeta.config === "object" ? assetMeta.config : {}
+        const pickAssetField = (key: string): any =>
+          assetMeta[key] !== undefined ? assetMeta[key] : rawAssetConfig[key]
+        const htmlHandling = pickAssetField("html_handling")
+        const notFoundHandling = pickAssetField("not_found_handling")
+        const runWorkerFirst = pickAssetField("run_worker_first")
+        const compatibilityDate = pickAssetField("compatibility_date") ?? metadata.compatibility_date
+        const compatibilityFlags = pickAssetField("compatibility_flags") ?? metadata.compatibility_flags
+        const assetConfig: AssetsConfig = {
+          ...(typeof htmlHandling === "string" ? { html_handling: htmlHandling } : {}),
+          ...(typeof notFoundHandling === "string" ? { not_found_handling: notFoundHandling } : {}),
+          ...(runWorkerFirst !== undefined ? { run_worker_first: runWorkerFirst } : {}),
+          ...(typeof compatibilityDate === "string" ? { compatibility_date: compatibilityDate } : {}),
+          ...(Array.isArray(compatibilityFlags) ? { compatibility_flags: compatibilityFlags } : {})
+        }
         assetsSync =
-          callbacks.assetsStore.finalizeForScript(scriptName, String(metadata.assets.jwt), metadata.assets.config) ??
-          undefined
+          callbacks.assetsStore.finalizeForScript(scriptName, String(metadata.assets.jwt), assetConfig) ?? undefined
       }
       const finalRecord: DeployedScriptRecord = assetsSync ? { ...record, assets: assetsSync } : record
 

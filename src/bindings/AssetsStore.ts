@@ -11,6 +11,8 @@ export interface AssetsConfig {
   readonly html_handling?: "auto-trailing-slash" | "force-trailing-slash" | "drop-trailing-slash" | "none" | string
   readonly not_found_handling?: "none" | "single-page-application" | "404-page" | string
   readonly run_worker_first?: boolean | ReadonlyArray<string>
+  readonly compatibility_date?: string
+  readonly compatibility_flags?: ReadonlyArray<string>
 }
 
 export interface ScriptAssetsBundle {
@@ -37,12 +39,12 @@ interface PendingUploadSession {
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".cjs": "application/javascript; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".map": "application/json; charset=utf-8",
+  ".json": "application/json",
+  ".map": "application/json",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -73,10 +75,56 @@ const contentTypeForPath = (assetPath: string): string => {
 }
 
 const matchesGlobRule = (rule: string, pathname: string): boolean => {
-  const escaped = rule
-    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-  return new RegExp(`^${escaped}$`).test(pathname)
+  try {
+    const escaped = rule
+      .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, ".*")
+    return new RegExp(`^${escaped}$`).test(pathname)
+  } catch {
+    return false
+  }
+}
+
+const decodeAssetPath = (pathname: string): string =>
+  pathname
+    .split("/")
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment)
+      } catch {
+        return segment
+      }
+    })
+    .join("/")
+    .replace(/\/+/g, "/")
+
+const encodeAssetPath = (pathname: string): string =>
+  pathname
+    .split("/")
+    .map((segment) => {
+      try {
+        return encodeURIComponent(segment)
+      } catch {
+        return segment
+      }
+    })
+    .join("/")
+
+const navigationPrefersAssetServing = (config: AssetsConfig): boolean => {
+  const flags = config.compatibility_flags ?? []
+  if (flags.includes("assets_navigation_prefers_asset_serving")) return true
+  if (flags.includes("assets_navigation_has_no_effect")) return false
+  const date = config.compatibility_date ?? "2021-11-02"
+  return date >= "2025-04-01"
+}
+
+interface AssetIntent {
+  readonly asset?: {
+    readonly path: string
+    readonly entry: AssetManifestEntry
+    readonly status: number
+  }
+  readonly redirect?: string
 }
 
 export class AssetsStore {
@@ -342,21 +390,244 @@ export class AssetsStore {
     const rwf = bundle.config.run_worker_first
     if (rwf === true) return true
     if (!rwf || !Array.isArray(rwf) || rwf.length === 0) return false
-
-    let matched = false
+    const assetRules: Array<string> = []
+    const userRules: Array<string> = []
     for (const rawRule of rwf) {
       const rule = String(rawRule)
-      if (rule.startsWith("!")) {
-        if (matchesGlobRule(rule.slice(1), pathname)) return false
-      } else if (matchesGlobRule(rule, pathname)) {
-        matched = true
-      }
+      if (rule.startsWith("!/")) assetRules.push(rule.slice(1))
+      else if (rule.startsWith("/")) userRules.push(rule)
     }
-    return matched
+    if (assetRules.some((rule) => matchesGlobRule(rule, pathname))) return false
+    return userRules.some((rule) => matchesGlobRule(rule, pathname))
+  }
+
+  private computeIntent(
+    pathname: string,
+    config: AssetsConfig,
+    manifest: Record<string, AssetManifestEntry>,
+    skipRedirects: boolean
+  ): AssetIntent | null {
+    const exists = (p: string): AssetManifestEntry | undefined => manifest[p]
+    const mkAsset = (p: string, status = 200): AssetIntent | null => {
+      const entry = exists(p)
+      return entry ? { asset: { path: p, entry, status } } : null
+    }
+    const safeRedirect = (file: string, destination: string, skip: boolean): AssetIntent | null => {
+      if (skip) return null
+      if (!exists(destination)) {
+        const intent = this.computeIntent(destination, config, manifest, true)
+        const fileEntry = exists(file)
+        if (intent?.asset && fileEntry && intent.asset.entry.hash === fileEntry.hash) {
+          return { redirect: destination }
+        }
+      }
+      return null
+    }
+    const notFound = (p: string): AssetIntent | null => {
+      const nfh = config.not_found_handling ?? "none"
+      if (nfh === "single-page-application") {
+        const idx = exists("/index.html")
+        return idx ? { asset: { path: "/index.html", entry: idx, status: 200 } } : null
+      }
+      if (nfh === "404-page") {
+        let cwd = p
+        while (cwd) {
+          cwd = cwd.slice(0, cwd.lastIndexOf("/"))
+          const page = exists(`${cwd}/404.html`)
+          if (page) return { asset: { path: `${cwd}/404.html`, entry: page, status: 404 } }
+        }
+        return null
+      }
+      return null
+    }
+
+    const htmlHandling = config.html_handling ?? "auto-trailing-slash"
+    const exact = exists(pathname)
+
+    if (htmlHandling === "auto-trailing-slash") {
+      if (pathname.endsWith("/index")) {
+        if (exact) return mkAsset(pathname)
+        let r = safeRedirect(`${pathname}.html`, pathname.slice(0, -5), skipRedirects)
+        if (r) return r
+        r = safeRedirect(`${pathname.slice(0, -6)}.html`, pathname.slice(0, -6), skipRedirects)
+        if (r) return r
+      } else if (pathname.endsWith("/index.html")) {
+        let r = safeRedirect(pathname, pathname.slice(0, -10), skipRedirects)
+        if (r) return r
+        r = safeRedirect(`${pathname.slice(0, -11)}.html`, pathname.slice(0, -11), skipRedirects)
+        if (r) return r
+      } else if (pathname.endsWith("/")) {
+        const idx = mkAsset(`${pathname}index.html`)
+        if (idx) return idx
+        const r = safeRedirect(`${pathname.slice(0, -1)}.html`, pathname.slice(0, -1), skipRedirects)
+        if (r) return r
+      } else if (pathname.endsWith(".html")) {
+        let r = safeRedirect(pathname, pathname.slice(0, -5), skipRedirects)
+        if (r) return r
+        r = safeRedirect(`${pathname.slice(0, -5)}/index.html`, `${pathname.slice(0, -5)}/`, skipRedirects)
+        if (r) return r
+      }
+      if (exact) return mkAsset(pathname)
+      const htmlFile = mkAsset(`${pathname}.html`)
+      if (htmlFile) return htmlFile
+      const r = safeRedirect(`${pathname}/index.html`, `${pathname}/`, skipRedirects)
+      if (r) return r
+      return notFound(pathname)
+    }
+
+    if (htmlHandling === "force-trailing-slash") {
+      if (pathname.endsWith("/index")) {
+        if (exact) return mkAsset(pathname)
+        let r = safeRedirect(`${pathname}.html`, pathname.slice(0, -5), skipRedirects)
+        if (r) return r
+        r = safeRedirect(`${pathname.slice(0, -6)}.html`, pathname.slice(0, -5), skipRedirects)
+        if (r) return r
+      } else if (pathname.endsWith("/index.html")) {
+        let r = safeRedirect(pathname, pathname.slice(0, -10), skipRedirects)
+        if (r) return r
+        r = safeRedirect(`${pathname.slice(0, -11)}.html`, pathname.slice(0, -10), skipRedirects)
+        if (r) return r
+      } else if (pathname.endsWith("/")) {
+        const idx = mkAsset(`${pathname}index.html`)
+        if (idx) return idx
+        const htmlFile = mkAsset(`${pathname.slice(0, -1)}.html`)
+        if (htmlFile) return htmlFile
+      } else if (pathname.endsWith(".html")) {
+        let r = safeRedirect(pathname, `${pathname.slice(0, -5)}/`, skipRedirects)
+        if (r) return r
+        if (exact) return mkAsset(pathname)
+        r = safeRedirect(`${pathname.slice(0, -5)}/index.html`, `${pathname.slice(0, -5)}/`, skipRedirects)
+        if (r) return r
+      }
+      if (exact) return mkAsset(pathname)
+      const r1 = safeRedirect(`${pathname}.html`, `${pathname}/`, skipRedirects)
+      if (r1) return r1
+      const r2 = safeRedirect(`${pathname}/index.html`, `${pathname}/`, skipRedirects)
+      if (r2) return r2
+      return notFound(pathname)
+    }
+
+    if (htmlHandling === "drop-trailing-slash") {
+      if (pathname.endsWith("/index")) {
+        if (exact) return mkAsset(pathname)
+        if (pathname === "/index") {
+          const r = safeRedirect("/index.html", "/", skipRedirects)
+          if (r) return r
+        } else {
+          let r = safeRedirect(`${pathname.slice(0, -6)}.html`, pathname.slice(0, -6), skipRedirects)
+          if (r) return r
+          r = safeRedirect(`${pathname}.html`, pathname.slice(0, -6), skipRedirects)
+          if (r) return r
+        }
+      } else if (pathname.endsWith("/index.html")) {
+        if (pathname === "/index.html") {
+          const r = safeRedirect("/index.html", "/", skipRedirects)
+          if (r) return r
+        } else {
+          let r = safeRedirect(pathname, pathname.slice(0, -11), skipRedirects)
+          if (r) return r
+          if (exact) return mkAsset(pathname)
+          r = safeRedirect(`${pathname.slice(0, -11)}.html`, pathname.slice(0, -11), skipRedirects)
+          if (r) return r
+        }
+      } else if (pathname.endsWith("/")) {
+        if (pathname === "/") {
+          const idx = mkAsset("/index.html")
+          if (idx) return idx
+        } else {
+          let r = safeRedirect(`${pathname.slice(0, -1)}.html`, pathname.slice(0, -1), skipRedirects)
+          if (r) return r
+          r = safeRedirect(`${pathname.slice(0, -1)}/index.html`, pathname.slice(0, -1), skipRedirects)
+          if (r) return r
+        }
+      } else if (pathname.endsWith(".html")) {
+        let r = safeRedirect(pathname, pathname.slice(0, -5), skipRedirects)
+        if (r) return r
+        r = safeRedirect(`${pathname.slice(0, -5)}/index.html`, pathname.slice(0, -5), skipRedirects)
+        if (r) return r
+      }
+      if (exact) return mkAsset(pathname)
+      const htmlFile = mkAsset(`${pathname}.html`)
+      if (htmlFile) return htmlFile
+      const idxFile = mkAsset(`${pathname}/index.html`)
+      if (idxFile) return idxFile
+      return notFound(pathname)
+    }
+
+    // html_handling === "none"
+    if (exact) return mkAsset(pathname)
+    return notFound(pathname)
+  }
+
+  private serveIntent(
+    bundle: ScriptAssetsBundle,
+    request: Request,
+    rawPathname: string,
+    decodedPathname: string,
+    search: string,
+    effectiveNotFoundHandling: string | undefined
+  ): Response | null {
+    const config: AssetsConfig = {
+      ...bundle.config,
+      not_found_handling: effectiveNotFoundHandling ?? bundle.config.not_found_handling ?? "none"
+    }
+    const intent = this.computeIntent(decodedPathname, config, bundle.manifest, false)
+    if (!intent) return null
+
+    const decodedDestination = intent.redirect ?? decodedPathname
+    const encodedDestination = encodeAssetPath(decodedDestination)
+    if ((encodedDestination !== rawPathname && intent.asset) || intent.redirect) {
+      return new Response(null, {
+        status: 307,
+        statusText: "Temporary Redirect",
+        headers: { location: `${encodedDestination}${search}` }
+      })
+    }
+    if (!intent.asset) return null
+
+    const { entry, status, path: matchedPath } = intent.asset
+    const bytes = this.getBlob(entry.hash)
+    if (!bytes) return null
+
+    const method = (request.method || "GET").toUpperCase()
+    const etag = `"${entry.hash}"`
+    const ct = contentTypeForPath(matchedPath)
+    const isImmutable =
+      matchedPath.startsWith("/_next/static/") ||
+      matchedPath.startsWith("/assets/") ||
+      /\.[a-f0-9]{8,}\.(js|css|woff2?|png|svg|webp)$/i.test(matchedPath)
+    const cacheControl = isImmutable
+      ? "public, max-age=31536000, immutable"
+      : ct.startsWith("text/html")
+      ? "public, max-age=0, must-revalidate"
+      : "public, max-age=3600"
+
+    const ifNoneMatch = request.headers.get("if-none-match") || ""
+    if (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`) {
+      return new Response(null, {
+        status: 304,
+        statusText: "Not Modified",
+        headers: {
+          "content-type": ct,
+          etag,
+          "cache-control": cacheControl
+        }
+      })
+    }
+
+    return new Response(method === "HEAD" ? null : new Uint8Array(bytes), {
+      status,
+      headers: {
+        "content-type": ct,
+        "content-length": String(bytes.length),
+        etag,
+        "cache-control": cacheControl
+      }
+    })
   }
 
   /**
-   * Attempts to match and serve a static asset for `scriptName`.
+   * Attempts to match and serve a static asset for `scriptName` (asset-worker semantics).
    * Returns `null` when no asset matches (caller should fall through to Worker or return 404).
    */
   matchAsset(
@@ -369,83 +640,73 @@ export class AssetsStore {
     const method = (request.method || "GET").toUpperCase()
     if (method !== "GET" && method !== "HEAD") return null
 
-    let pathname: string
-    try {
-      pathname = decodeURIComponent(new URL(request.url).pathname)
-    } catch {
-      pathname = new URL(request.url).pathname
-    }
-    if (!pathname.startsWith("/")) pathname = `/${pathname}`
+    const url = new URL(request.url)
+    const rawPathname = url.pathname
+    const decodedPathname = decodeAssetPath(rawPathname)
+    const nfh =
+      options?.allowNotFoundFallback === false
+        ? "none"
+        : bundle.config.not_found_handling ?? "none"
+    return this.serveIntent(bundle, request, rawPathname, decodedPathname, url.search, nfh)
+  }
 
-    const manifest = bundle.manifest
-    const htmlHandling = bundle.config.html_handling ?? "auto-trailing-slash"
+  /**
+   * Router-level assets parity (`run_worker_first`, `html_handling`, `not_found_handling`,
+   * `Sec-Fetch-Mode: navigate` compatibility). Mirrors workerd's router-worker + asset-worker:
+   * returns a Response when assets should handle the request, or `null` when the Worker should run.
+   */
+  tryServe(scriptName: string, request: Request): Response | null {
+    const bundle = this.scripts.get(scriptName)
+    if (!bundle) return null
+    const method = (request.method || "GET").toUpperCase()
+    if (method !== "GET" && method !== "HEAD") return null
 
-    const candidates: Array<string> = [pathname]
-    if (htmlHandling !== "none") {
-      if (pathname.endsWith("/")) {
-        candidates.push(`${pathname}index.html`)
-        if (pathname.length > 1) {
-          candidates.push(`${pathname.slice(0, -1)}.html`)
-        }
-      } else {
-        candidates.push(`${pathname}.html`)
-        candidates.push(`${pathname}/index.html`)
+    const url = new URL(request.url)
+    const pathname = url.pathname
+    const decodedPathname = decodeAssetPath(pathname)
+    const config = bundle.config
+    const rwf = config.run_worker_first
+
+    if (Array.isArray(rwf)) {
+      // Static routing (`run_worker_first` glob array): !assets rules win, then worker rules.
+      const assetRules: Array<string> = []
+      const userRules: Array<string> = []
+      for (const rawRule of rwf) {
+        const rule = String(rawRule)
+        if (rule.startsWith("!/")) assetRules.push(rule.slice(1))
+        else if (rule.startsWith("/")) userRules.push(rule)
       }
-    }
-
-    let matchedPath: string | null = null
-    let entry: AssetManifestEntry | undefined
-    for (const cand of candidates) {
-      if (manifest[cand]) {
-        matchedPath = cand
-        entry = manifest[cand]
-        break
+      if (assetRules.some((rule) => matchesGlobRule(rule, pathname))) {
+        const hit = this.serveIntent(
+          bundle,
+          request,
+          pathname,
+          decodedPathname,
+          url.search,
+          config.not_found_handling ?? "none"
+        )
+        return hit ?? new Response(null, { status: 404, statusText: "Not Found" })
       }
-    }
-
-    let status = 200
-    if (!entry && options?.allowNotFoundFallback) {
-      const nfh = bundle.config.not_found_handling
-      if (nfh === "single-page-application" && manifest["/index.html"]) {
-        matchedPath = "/index.html"
-        entry = manifest["/index.html"]
-      } else if (nfh === "404-page" && manifest["/404.html"]) {
-        matchedPath = "/404.html"
-        entry = manifest["/404.html"]
-        status = 404
+      if (userRules.some((rule) => matchesGlobRule(rule, pathname))) {
+        return null
       }
+      // `has_static_routing` makes not_found_handling apply regardless of Sec-Fetch-Mode.
+      return this.serveIntent(
+        bundle,
+        request,
+        pathname,
+        decodedPathname,
+        url.search,
+        config.not_found_handling ?? "none"
+      )
     }
 
-    if (!entry || !matchedPath) return null
-    const bytes = this.getBlob(entry.hash)
-    if (!bytes) return null
+    if (rwf === true) return null
 
-    const etag = `"${entry.hash}"`
-    const ifNoneMatch = request.headers.get("if-none-match")
-    if (ifNoneMatch && ifNoneMatch === etag && status === 200) {
-      return new Response(null, { status: 304, headers: { etag } })
-    }
-
-    const ct = contentTypeForPath(matchedPath)
-    const isImmutable =
-      matchedPath.startsWith("/_next/static/") ||
-      matchedPath.startsWith("/assets/") ||
-      /\.[a-f0-9]{8,}\.(js|css|woff2?|png|svg|webp)$/i.test(matchedPath)
-    const cacheControl = isImmutable
-      ? "public, max-age=31536000, immutable"
-      : ct.startsWith("text/html")
-      ? "public, max-age=0, must-revalidate"
-      : "public, max-age=3600"
-
-    return new Response(method === "HEAD" ? null : new Uint8Array(bytes), {
-      status,
-      headers: {
-        "content-type": ct,
-        "content-length": String(bytes.length),
-        etag,
-        "cache-control": cacheControl
-      }
-    })
+    const isNav =
+      navigationPrefersAssetServing(config) && request.headers.get("sec-fetch-mode") === "navigate"
+    const nfh = isNav ? config.not_found_handling ?? "none" : "none"
+    return this.serveIntent(bundle, request, pathname, decodedPathname, url.search, nfh)
   }
 
   /**
@@ -467,7 +728,7 @@ export class AssetsStore {
               )
         const hit = this.matchAsset(scriptName, req, { allowNotFoundFallback: true })
         if (hit) return hit
-        return new Response("Not Found", { status: 404 })
+        return new Response(null, { status: 404, statusText: "Not Found" })
       }
     }
   }

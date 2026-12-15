@@ -38,6 +38,8 @@
     "bench:cache": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/cache-api-e2e.mjs --bench",
     "test:html-rewriter": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/html-rewriter-cf-e2e.mjs",
     "bench:html-rewriter": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/html-rewriter-cf-e2e.mjs --bench",
+    "test:rpc-assets": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/rpc-assets-e2e.mjs",
+    "bench:rpc-assets": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/rpc-assets-e2e.mjs --bench",
     "bench:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/bench-d1-queues-vs-workerd.mjs",
     "test:inference": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/inference-migration-e2e.mjs",
     "test:all": "npm run typecheck && npm test && npm run test:spec && npm run test:security && npm run test:cluster && npm run test:chaos && npm run test:wrangler && npm run test:obs && npm run test:prod && npm run test:track-a && npm run test:track-b && npm run test:load",

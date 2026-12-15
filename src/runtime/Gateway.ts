@@ -561,7 +561,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
       })
 
       const reqStart = Date.now()
-      const finishResponse = (response: Response): void => {
+      const finishResponse = (response: Response, allowEdgeCache = true): void => {
         try {
           const durationMs = Math.max(0, Date.now() - reqStart)
           options.onHttpCompleted?.(active.scriptName, method, response.status || 200, durationMs)
@@ -651,7 +651,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
               outHeaders["set-cookie"] = [...streamSetCookies]
             }
             const cachePolicy =
-              isCacheEligibleReq && status === 200 && streamSetCookies.length === 0
+              isCacheEligibleReq && allowEdgeCache && status === 200 && streamSetCookies.length === 0
                 ? parsePublicCachePolicy(response.headers.get("cache-control"))
                 : null
             if (cachePolicy) {
@@ -731,7 +731,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
           // Case 2: Standard HTTP Response (zero-copy Erlang -> C-NIF `http.sendWebResponse` fast path!)
           const status = response.status || 200
           const stdCachePolicy =
-            isCacheEligibleReq && status === 200
+            isCacheEligibleReq && allowEdgeCache && status === 200
               ? parsePublicCachePolicy(response.headers.get("cache-control"))
               : null
 
@@ -810,7 +810,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
 
       const staticHit = options.matchStaticAsset?.(active.scriptName, request) ?? null
       if (staticHit) {
-        finishResponse(staticHit)
+        finishResponse(staticHit, false)
         return
       }
 
