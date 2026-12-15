@@ -180,3 +180,33 @@ export interface SerializedResponse {
   readonly headers: ReadonlyArray<readonly [string, string]>
   readonly bodyBase64: string
 }
+
+export interface IncomingRequestCfBotManagement {
+  readonly score: number
+  readonly verifiedBot: boolean
+  readonly corporateProxy: boolean
+  readonly staticResource: boolean
+}
+
+export interface IncomingRequestCfProperties {
+  readonly colo: string
+  readonly country: string
+  readonly city: string
+  readonly region: string
+  readonly regionCode: string
+  readonly continent: string
+  readonly timezone: string
+  readonly asn: number
+  readonly asOrganization: string
+  readonly httpProtocol: string
+  readonly tlsVersion: string
+  readonly tlsCipher: string
+  readonly clientTcpRtt: number
+  readonly edgeRequestKeepAliveStatus: number
+  readonly latitude: string
+  readonly longitude: string
+  readonly postalCode: string
+  readonly hostMetadata: Readonly<Record<string, unknown>>
+  readonly botManagement: IncomingRequestCfBotManagement
+  readonly [key: string]: unknown
+}

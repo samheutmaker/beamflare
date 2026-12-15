@@ -1,5 +1,6 @@
 import net from "node:net"
 import { createCachesGlobal } from "../bindings/CloudflareBindings"
+import { HTMLRewriter } from "../bindings/HtmlRewriter"
 import type { CFWebSocket } from "../types"
 import {
   encodeCloseFrame,
@@ -316,6 +317,9 @@ export const installCloudflareGlobals = (): void => {
   if (typeof (globalThis as any).caches === "undefined") {
     ;(globalThis as any).caches = createCachesGlobal()
   }
+  if (typeof (globalThis as any).HTMLRewriter === "undefined") {
+    ;(globalThis as any).HTMLRewriter = HTMLRewriter
+  }
   if (typeof (globalThis as any).scheduler === "undefined") {
     ;(globalThis as any).scheduler = {
       wait(ms: number): Promise<void> {
@@ -353,7 +357,13 @@ export const installCloudflareGlobals = (): void => {
           return
         }
         super(body, init)
-        if (body && typeof body === "object" && typeof body.getReader === "function") {
+        if (typeof body === "string") {
+          Object.defineProperty(this, "__beamflareRawText", {
+            value: body,
+            enumerable: false,
+            configurable: true
+          })
+        } else if (body && typeof body === "object" && typeof body.getReader === "function") {
           Object.defineProperty(this, "__beamflareStream", {
             get: () => this.body,
             enumerable: false,

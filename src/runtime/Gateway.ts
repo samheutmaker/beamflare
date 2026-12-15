@@ -4,6 +4,7 @@ import { handleWranglerApiRequest, type WranglerDeployCallbacks } from "../api/W
 import { DASHBOARD_HTML } from "../observability/DashboardHtml"
 import type { BeamflareEventBus, CloudflareTraceItem } from "../observability/EventBus"
 import type { ExecutionContext, WorkerHandler } from "../types"
+import { attachRequestCf } from "./RequestCf"
 import {
   computeAcceptKey,
   encodeCloseFrame,
@@ -516,6 +517,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
         headers: reqHdrs as any,
         body: body && !isGetOrHead ? new Uint8Array(body) : undefined
       })
+      attachRequestCf(request, { httpVersion: req.httpVersion })
 
       // Lazy `request.signal` (`enable_request_signal`): zero AbortController overhead unless accessed!
       let abortController: AbortController | null = null
@@ -985,6 +987,7 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             method: (req.method || "GET").toUpperCase(),
             headers: buildHeadersFromIncoming(req)
           })
+          attachRequestCf(request, { httpVersion: req.httpVersion })
           const response = await active.worker.fetch(request, active.env, SHARED_CTX)
 
           const proxyTarget = (response as any).__beamflareProxy as

@@ -67,6 +67,7 @@ import {
 } from "./DurableObjectActor"
 import { BeamflareDurableObjectId } from "./DurableObjectId"
 import { startGateway } from "./Gateway"
+import { attachRequestCf } from "./RequestCf"
 import { createNamespace, getLiveClusterNodes, type LocalDispatcher } from "./Namespace"
 
 export interface BeamflareInstance {
@@ -1763,6 +1764,9 @@ export const start = (
       const req = typeof requestOrUrl === "string"
         ? new Request(requestOrUrl.startsWith("http") ? requestOrUrl : `http://${host}:${boundPort}${requestOrUrl}`, init)
         : requestOrUrl
+      if ((req as any).cf === undefined) {
+        attachRequestCf(req)
+      }
       const ctx: ExecutionContext = {
         waitUntil(promise: Promise<unknown>) {
           promise.catch((err) => console.error("[beamflare] waitUntil error:", err))

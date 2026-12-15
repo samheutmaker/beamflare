@@ -76,4 +76,17 @@ export {
   type CloudflareCache,
   type CloudflareCacheStorage
 } from "./bindings/CacheBinding"
+export {
+  HTMLRewriter,
+  type ContentOptions,
+  type DocumentHandler,
+  type ElementHandler,
+  type HtmlRewriterComment,
+  type HtmlRewriterDoctype,
+  type HtmlRewriterDocumentEnd,
+  type HtmlRewriterElement,
+  type HtmlRewriterEndTag,
+  type HtmlRewriterText
+} from "./bindings/HtmlRewriter"
+export { attachRequestCf, getRequestCfProperties, type RequestCfMeta } from "./runtime/RequestCf"
 export type * from "./types"
