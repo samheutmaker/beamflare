@@ -657,6 +657,12 @@ export const startGateway = (options: GatewayOptions): Promise<GatewayHandle> =>
             }
 
             res.writeHead(status, statusText, outHeaders)
+            if (
+              typeof (res as any).flushHeaders === "function" &&
+              String(response.headers.get("content-type") || "").toLowerCase().includes("text/event-stream")
+            ) {
+              ;(res as any).flushHeaders()
+            }
 
             const reader = streamBody.getReader()
             activeStreamReader = reader

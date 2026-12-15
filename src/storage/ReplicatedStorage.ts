@@ -309,6 +309,12 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
   private readonly sm: QuePaxaStateMachine
   private readonly pendingSqlOps: Array<StorageOp> = []
   readonly sql: SqlStorage
+  readonly kv: {
+    get<T = unknown>(key: string): T | undefined
+    put<T = unknown>(key: string, value: T): void
+    delete(key: string): boolean
+    list<T = unknown>(options?: DurableObjectListOptions): Iterable<[string, T]>
+  }
 
   constructor(
     scopeKey: string,
@@ -417,6 +423,30 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
         }
       }
     }
+
+    const self = this
+    this.kv = {
+      get<T = unknown>(key: string): T | undefined {
+        const raw = sm.kvGet(scopeKey, key)
+        return raw === undefined ? undefined : decodeValue<T>(raw)
+      },
+      put<T = unknown>(key: string, value: T): void {
+        const valueJson = encodeValue(value)
+        sm.kvSet(scopeKey, key, valueJson)
+        pendingSql.push({ kind: "kv_put", key, valueJson })
+      },
+      delete(key: string): boolean {
+        const existed = sm.kvHas(scopeKey, key)
+        if (existed) {
+          sm.kvDelete(scopeKey, key)
+          pendingSql.push({ kind: "kv_delete", key })
+        }
+        return existed
+      },
+      list<T = unknown>(options?: DurableObjectListOptions): Iterable<[string, T]> {
+        return self.listSync<T>(options)
+      }
+    }
   }
 
   hasPendingSql(): boolean {
@@ -494,7 +524,7 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     await this.engine.propose(this.scopeKey, [{ kind: "kv_delete_all" }])
   }
 
-  list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+  private listSync<T = unknown>(options?: DurableObjectListOptions): Map<string, T> {
     let pairs = this.sm.kvEntries(this.scopeKey)
 
     if (options?.prefix !== undefined) {
@@ -524,7 +554,11 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     for (let i = 0; i < pairs.length; i++) {
       out.set(pairs[i][0], decodeValue<T>(pairs[i][1]))
     }
-    return Promise.resolve(out)
+    return out
+  }
+
+  list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+    return Promise.resolve(this.listSync<T>(options))
   }
 
   transactionSync<T>(closure: () => T): T {
@@ -537,6 +571,7 @@ export class QuePaxaDurableObjectStorage implements DurableObjectStorage {
     const self = this
     const txn: DurableObjectTransaction = {
       sql: this.sql,
+      kv: this.kv,
       get: ((k: any) => self.get(k)) as any,
       list: (opts) => self.list(opts),
       getAlarm: () => self.getAlarm(),

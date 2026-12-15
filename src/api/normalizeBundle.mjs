@@ -609,22 +609,34 @@ function passStaticSelfRefToThis(src, fileName) {
 function passPreserveFunctionToString(src, fileName) {
   const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
   const toStringTargets = new Set()
+  const inlineEdits = []
+  function unwrapParens(expr) {
+    let cur = expr
+    while (ts.isParenthesizedExpression(cur)) cur = cur.expression
+    return cur
+  }
   function findCalls(n) {
     if (
       ts.isCallExpression(n) &&
       n.arguments.length === 0 &&
       ts.isPropertyAccessExpression(n.expression) &&
-      n.expression.name.text === "toString" &&
-      ts.isIdentifier(n.expression.expression)
+      n.expression.name.text === "toString"
     ) {
-      toStringTargets.add(n.expression.expression.text)
+      const recv = unwrapParens(n.expression.expression)
+      if (ts.isIdentifier(recv)) {
+        toStringTargets.add(recv.text)
+      } else if (ts.isArrowFunction(recv) || ts.isFunctionExpression(recv)) {
+        const fnSrc = src.slice(recv.getStart(sf), recv.getEnd())
+        inlineEdits.push({ a: n.getStart(sf), b: n.getEnd(), text: JSON.stringify(fnSrc) })
+        return
+      }
     }
     ts.forEachChild(n, findCalls)
   }
   findCalls(sf)
-  if (toStringTargets.size === 0) return src
+  if (toStringTargets.size === 0 && inlineEdits.length === 0) return src
 
-  const edits = []
+  const edits = [...inlineEdits]
   function visitDecls(n) {
     if (
       ts.isVariableDeclaration(n) &&

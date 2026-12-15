@@ -27,6 +27,7 @@ export interface ExtraBindingSpec {
     | "assets"
     | "d1"
     | "queue"
+    | "workflow"
   readonly name: string
   readonly limit?: number
   readonly period?: number
@@ -37,6 +38,9 @@ export interface ExtraBindingSpec {
   readonly hyperdriveId?: string
   readonly databaseId?: string
   readonly queueName?: string
+  readonly workflowName?: string
+  readonly className?: string
+  readonly scriptName?: string
 }
 
 export interface DeployedScriptRecord {
@@ -53,6 +57,7 @@ export interface DeployedScriptRecord {
   ) => Promise<void> | void
   readonly tailHandler?: (events: ReadonlyArray<any>, env: any, ctx: any) => Promise<void> | void
   readonly queueHandler?: (batch: any, env: any, ctx: any) => Promise<void> | void
+  readonly workflowClasses?: Record<string, new (ctx: any, env: any) => any>
   readonly tailConsumers: ReadonlyArray<string>
   readonly durableObjects: ReadonlyArray<DurableObjectBindingConfig>
   readonly extraBindings: ReadonlyArray<ExtraBindingSpec>
@@ -239,6 +244,49 @@ export function waitUntil(promise) {
   if (promise && typeof promise.catch === "function") {
     promise.catch(() => {});
   }
+}
+
+export class NonRetryableError extends Error {
+  constructor(message, name = "NonRetryableError") {
+    super(message);
+    this.name = name;
+    if (message !== undefined) this.message = String(message);
+  }
+}
+
+export const exports = {};
+`
+
+const CF_WORKFLOWS_SHIM = `
+export class NonRetryableError extends Error {
+  constructor(message, name = "NonRetryableError") {
+    super(message);
+    this.name = name;
+    if (message !== undefined) this.message = String(message);
+  }
+}
+
+export class WorkflowEntrypoint {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+`
+
+const CF_EMAIL_SHIM = `
+export class EmailMessage {
+  constructor(from, to, raw) {
+    this.from = from;
+    this.to = to;
+    this.raw = raw;
+  }
+}
+`
+
+const CF_SOCKETS_SHIM = `
+export function connect(_address, _options) {
+  throw new Error("cloudflare:sockets connect() is not configured for this worker");
 }
 `
 
@@ -446,12 +494,17 @@ const compileAndLoadUploadedWorker = async (options: {
   fs.mkdirSync(srcDir, { recursive: true })
   fs.mkdirSync(beamDir, { recursive: true })
 
-  // Provide drop-in `cloudflare:workers` shim right inside the staging bundle
+  // Provide drop-in `cloudflare:*` shims right inside the staging bundle
   fs.writeFileSync(path.join(srcDir, "__bf_cloudflare_workers.mjs"), CF_WORKERS_SHIM, "utf8")
+  fs.writeFileSync(path.join(srcDir, "__bf_cloudflare_workflows.mjs"), CF_WORKFLOWS_SHIM, "utf8")
+  fs.writeFileSync(path.join(srcDir, "__bf_cloudflare_email.mjs"), CF_EMAIL_SHIM, "utf8")
+  fs.writeFileSync(path.join(srcDir, "__bf_cloudflare_sockets.mjs"), CF_SOCKETS_SHIM, "utf8")
 
   const mainModuleName: string = options.metadata.main_module || "index.js"
   const rewrittenNames = new Set<string>()
   let needsIsolatePool = process.env.BEAMFLARE_ISOLATE_POOL === "1"
+  let totalJsBytes = 0
+  let hasUnsafeScratchGlobal = false
 
   for (const part of options.moduleParts) {
     const fileName = part.filename || part.name
@@ -466,19 +519,30 @@ const compileAndLoadUploadedWorker = async (options: {
       fileName.endsWith(".cjs")
     ) {
       let code = part.data.toString("utf8")
+      totalJsBytes += code.length
       // Auto-detect frameworks that mutate single-threaded module-level scratch globals
       // synchronously per request (Zod v4 `_zodDesc`, Svelte 5 `ssr_context`).
       if (
-        !needsIsolatePool &&
+        !hasUnsafeScratchGlobal &&
         (code.includes("_zodDesc") || code.includes("ssr_context") || code.includes("lifecycle_outside_component"))
       ) {
-        needsIsolatePool = true
+        hasUnsafeScratchGlobal = true
       }
-      // Rewrite `cloudflare:workers` (including minified `from"cloudflare:workers"`!) to our local shim
+      // Rewrite `cloudflare:*` (including minified `from"cloudflare:..."` and bare `import"cloudflare:..."`!) to our local shims
       const relDepth = path.dirname(fileName) === "." ? "./" : "../".repeat(path.dirname(fileName).split("/").length)
       code = code
         .replace(/from\s*["']cloudflare:workers["']/g, `from "${relDepth}__bf_cloudflare_workers.mjs"`)
+        .replace(/import\s*["']cloudflare:workers["']/g, `import "${relDepth}__bf_cloudflare_workers.mjs"`)
         .replace(/require\(\s*["']cloudflare:workers["']\s*\)/g, `require("${relDepth}__bf_cloudflare_workers.mjs")`)
+        .replace(/from\s*["']cloudflare:workflows["']/g, `from "${relDepth}__bf_cloudflare_workflows.mjs"`)
+        .replace(/import\s*["']cloudflare:workflows["']/g, `import "${relDepth}__bf_cloudflare_workflows.mjs"`)
+        .replace(/require\(\s*["']cloudflare:workflows["']\s*\)/g, `require("${relDepth}__bf_cloudflare_workflows.mjs")`)
+        .replace(/from\s*["']cloudflare:email["']/g, `from "${relDepth}__bf_cloudflare_email.mjs"`)
+        .replace(/import\s*["']cloudflare:email["']/g, `import "${relDepth}__bf_cloudflare_email.mjs"`)
+        .replace(/require\(\s*["']cloudflare:email["']\s*\)/g, `require("${relDepth}__bf_cloudflare_email.mjs")`)
+        .replace(/from\s*["']cloudflare:sockets["']/g, `from "${relDepth}__bf_cloudflare_sockets.mjs"`)
+        .replace(/import\s*["']cloudflare:sockets["']/g, `import "${relDepth}__bf_cloudflare_sockets.mjs"`)
+        .replace(/require\(\s*["']cloudflare:sockets["']\s*\)/g, `require("${relDepth}__bf_cloudflare_sockets.mjs")`)
       // Strip sourceMappingURL comments to keep compile clean
       code = code.replace(/\/\/# sourceMappingURL=.*$/gm, "")
       fs.writeFileSync(targetPath, code, "utf8")
@@ -606,6 +670,15 @@ const compileAndLoadUploadedWorker = async (options: {
             )
           }
         }
+  if (
+    !needsIsolatePool &&
+    process.env.BEAMFLARE_ISOLATE_POOL !== "0" &&
+    hasUnsafeScratchGlobal &&
+    totalJsBytes <= 2 * 1024 * 1024
+  ) {
+    needsIsolatePool = true
+  }
+
   const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(
     baseWorker,
     isolatedOtel,
@@ -614,6 +687,12 @@ const compileAndLoadUploadedWorker = async (options: {
 
   const durableObjects: Array<DurableObjectBindingConfig> = []
   const extraBindings: Array<ExtraBindingSpec> = []
+  const workflowClasses: Record<string, new (ctx: any, env: any) => any> = {}
+  for (const [expName, expVal] of Object.entries(modExports)) {
+    if (typeof expVal === "function" && typeof (expVal as any).prototype?.run === "function") {
+      workflowClasses[expName] = expVal as any
+    }
+  }
   const vars: Record<string, unknown> = {}
   const bindings: Array<any> = Array.isArray(options.metadata.bindings) ? options.metadata.bindings : []
 
@@ -693,6 +772,20 @@ const compileAndLoadUploadedWorker = async (options: {
         name: b.name,
         queueName: String(b.queue_name ?? b.queue ?? b.name)
       })
+    } else if (b.type === "workflow" && b.name) {
+      const className = String(b.class_name ?? b.className ?? "")
+      const workflowName = String(b.workflow_name ?? b.workflowName ?? b.name)
+      const targetScript = String(b.script_name ?? b.scriptName ?? options.scriptName)
+      if (className && typeof modExports[className] === "function") {
+        workflowClasses[className] = modExports[className]
+      }
+      extraBindings.push({
+        type: "workflow",
+        name: b.name,
+        workflowName,
+        className,
+        scriptName: targetScript
+      })
     } else if (b.type === "secret_text" && b.name && typeof b.text === "string") {
       vars[b.name] = b.text
     }
@@ -753,6 +846,7 @@ const compileAndLoadUploadedWorker = async (options: {
     scheduledHandler,
     tailHandler,
     queueHandler,
+    workflowClasses,
     tailConsumers,
     durableObjects,
     extraBindings,
@@ -1000,6 +1094,39 @@ export const handleWranglerApiRequest = async (
         type: "worker",
         settings,
         dead_letter_queue: parsed.dead_letter_queue
+      })
+    }
+    if (method === "DELETE") {
+      return ok({})
+    }
+  }
+
+  // Cloudflare Workflows REST API (`wrangler deploy` with `[[workflows]]` registers workflow definitions!)
+  if (/^\/accounts\/[^/]+\/workflows$/.test(normalized)) {
+    if (method === "GET") {
+      return ok([])
+    }
+  }
+  const workflowMatch = normalized.match(/^\/accounts\/[^/]+\/workflows\/([^/]+)$/)
+  if (workflowMatch) {
+    const wfName = decodeURIComponent(workflowMatch[1])
+    if (method === "PUT" || method === "POST") {
+      const parsed = body && body.length > 0 ? JSON.parse(body.toString("utf8")) : {}
+      return ok({
+        id: crypto.randomUUID(),
+        name: wfName,
+        script_name: String(parsed.script_name || ""),
+        class_name: String(parsed.class_name || ""),
+        created_on: new Date().toISOString(),
+        modified_on: new Date().toISOString()
+      })
+    }
+    if (method === "GET") {
+      return ok({
+        id: wfName,
+        name: wfName,
+        created_on: new Date().toISOString(),
+        modified_on: new Date().toISOString()
       })
     }
     if (method === "DELETE") {

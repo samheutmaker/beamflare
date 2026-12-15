@@ -1,4 +1,4 @@
-export { DurableObject } from "./cloudflare-workers"
+export { DurableObject, NonRetryableError, WorkerEntrypoint, WorkflowEntrypoint } from "./cloudflare-workers"
 export { ownerFor } from "./cluster/ShardRing"
 export { DetsLog, type QuePaxaLogEntry, type StorageOp } from "./consensus/DetsLog"
 export {
@@ -53,4 +53,18 @@ export {
   type QueueMessage,
   type QueueStats
 } from "./bindings/QueueBinding"
+export {
+  WorkflowEngine,
+  parseWorkflowDurationMs,
+  type WorkflowBinding,
+  type WorkflowCreateOptions,
+  type WorkflowEvent,
+  type WorkflowInstance,
+  type WorkflowInstanceStatus,
+  type WorkflowReceivedEvent,
+  type WorkflowStats,
+  type WorkflowStatusKind,
+  type WorkflowStep,
+  type WorkflowStepConfig
+} from "./bindings/WorkflowBinding"
 export type * from "./types"

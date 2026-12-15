@@ -17,6 +17,7 @@ import {
 import { AssetsStore } from "../bindings/AssetsStore"
 import { createD1DatabaseBinding, type D1Database } from "../bindings/D1Binding"
 import { QueueBroker, type QueueConsumerConfig } from "../bindings/QueueBinding"
+import { WorkflowEngine } from "../bindings/WorkflowBinding"
 import {
   createAnalyticsEngineBinding,
   createKVNamespaceBinding,
@@ -738,6 +739,21 @@ export const start = (
       persistQueueConsumers()
     }
 
+    const workflowEngine = new WorkflowEngine({
+      dataDir,
+      resolveEntrypoint: (scriptName, className) => {
+        const rec = deployedScripts.get(scriptName)
+        const ctor = rec?.workflowClasses?.[className]
+        if (!ctor) return undefined
+        return { ctor, env: scriptEnvs.get(scriptName) ?? env }
+      },
+      onEvent: (kind, summary, data) => {
+        if (eventBus.hasActiveWatchers()) {
+          eventBus.emit(kind as any, summary, data ?? {})
+        }
+      }
+    })
+
     const materializeExtraBinding = (spec: ExtraBindingSpec, scriptName: string): unknown => {
       switch (spec.type) {
         case "ratelimit":
@@ -762,6 +778,12 @@ export const start = (
           return getOrCreateD1Binding(spec.databaseId ?? spec.name)
         case "queue":
           return queueBroker.createProducerBinding(spec.queueName ?? spec.name)
+        case "workflow":
+          return workflowEngine.createBinding({
+            workflowName: spec.workflowName ?? spec.name,
+            className: spec.className ?? "",
+            scriptName: spec.scriptName ?? scriptName
+          })
         case "r2_bucket":
           return createR2BucketBinding({
             bucketName: spec.bucketName ?? spec.name,
@@ -889,6 +911,12 @@ export const start = (
         className: spec.className,
         constructor: modExports[spec.className]
       }))
+      const workflowClasses: Record<string, new (ctx: any, env: any) => any> = {}
+      for (const [expName, expVal] of Object.entries(modExports)) {
+        if (typeof expVal === "function" && typeof (expVal as any).prototype?.run === "function") {
+          workflowClasses[expName] = expVal as any
+        }
+      }
       const rawDefault = modExports.default
       const baseWorker =
         typeof rawDefault?.fetch === "function"
@@ -969,6 +997,7 @@ export const start = (
         scheduledHandler,
         tailHandler,
         queueHandler,
+        workflowClasses,
         tailConsumers: payload.tailConsumers ?? [],
         durableObjects,
         extraBindings: (payload.extraBindings ?? []) as ReadonlyArray<ExtraBindingSpec>,
@@ -1478,6 +1507,7 @@ export const start = (
         routes: routeTable.list(),
         schedules: cronScheduler.list(),
         queues: queueBroker.listStats(),
+        workflows: workflowEngine.listStats(),
         activeObjects: localActors.raw.size,
         objects,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
@@ -1638,6 +1668,7 @@ export const start = (
         Effect.sync(() => {
           clearInterval(timer)
           queueBroker.stop()
+          workflowEngine.stop()
         })
     )
 

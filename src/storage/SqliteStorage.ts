@@ -126,6 +126,12 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
   private readonly kvPutStmt: ReturnType<DatabaseSync["prepare"]>
   private readonly kvDelStmt: ReturnType<DatabaseSync["prepare"]>
   readonly sql: SqlStorage
+  readonly kv: {
+    get<T = unknown>(key: string): T | undefined
+    put<T = unknown>(key: string, value: T): void
+    delete(key: string): boolean
+    list<T = unknown>(options?: DurableObjectListOptions): Iterable<[string, T]>
+  }
 
   constructor(
     dbPath: string,
@@ -241,6 +247,24 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
         }
       }
     }
+
+    const self = this
+    this.kv = {
+      get<T = unknown>(key: string): T | undefined {
+        const row = self.kvGetStmt.get(key) as { v: string } | undefined
+        return row === undefined ? undefined : decodeValue<T>(row.v)
+      },
+      put<T = unknown>(key: string, value: T): void {
+        self.kvPutStmt.run(key, encodeValue(value))
+      },
+      delete(key: string): boolean {
+        const res = self.kvDelStmt.run(key) as { changes?: number }
+        return (res?.changes ?? 0) > 0
+      },
+      list<T = unknown>(options?: DurableObjectListOptions): Iterable<[string, T]> {
+        return self.listSync<T>(options)
+      }
+    }
   }
 
   get<T = unknown>(key: string): Promise<T | undefined>
@@ -327,7 +351,7 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
     this.onAlarmChanged?.(null)
   }
 
-  async list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+  private listSync<T = unknown>(options?: DurableObjectListOptions): Map<string, T> {
     const clauses: Array<string> = []
     const params: Array<any> = []
 
@@ -364,6 +388,10 @@ export class BeamflareSqliteStorage implements DurableObjectStorage {
       out.set(r.k, decodeValue<T>(r.v))
     }
     return out
+  }
+
+  async list<T = unknown>(options?: DurableObjectListOptions): Promise<Map<string, T>> {
+    return this.listSync<T>(options)
   }
 
   transactionSync<T>(closure: () => T): T {

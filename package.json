@@ -30,6 +30,8 @@
     "test:track-a": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/track-a-e2e.mjs",
     "test:track-b": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/track-b-e2e.mjs",
     "test:frameworks": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/frameworks-e2e.mjs",
+    "test:frameworks-ext": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/frameworks-extended-e2e.mjs",
+    "test:platform": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/workflows-agents-mcp-e2e.mjs",
     "test:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/d1-queues-e2e.mjs",
     "bench:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/bench-d1-queues-vs-workerd.mjs",
     "test:inference": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/inference-migration-e2e.mjs",

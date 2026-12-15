@@ -382,7 +382,12 @@ export const createDurableObjectHost = (options: {
     }
   }
 
-  instance = new options.ctor(state, options.env)
+  try {
+    instance = new options.ctor(state, options.env)
+  } catch (err: any) {
+    console.error(`[beamflare] DO constructor '${options.bindingName}' failed:`, err?.stack || err?.message || err)
+    throw err
+  }
 
   // Re-arm any persisted alarm that survived a restart / node failover
   const existingAlarm = storage.getAlarmSync()

@@ -26,6 +26,28 @@ export class WorkerEntrypoint<Env = Record<string, unknown>> {
   }
 }
 
+export class WorkflowEntrypoint<Env = Record<string, unknown>, Params = unknown> {
+  protected readonly ctx: unknown
+  protected readonly env: Env
+
+  constructor(ctx: unknown, env: Env) {
+    this.ctx = ctx
+    this.env = env
+  }
+
+  run(_event: { readonly payload: Params; readonly timestamp: Date; readonly instanceId: string }, _step: any): Promise<unknown> | unknown {
+    return undefined
+  }
+}
+
+export class NonRetryableError extends Error {
+  constructor(message?: string, name = "NonRetryableError") {
+    super(message)
+    this.name = name
+    if (message !== undefined) this.message = String(message)
+  }
+}
+
 export class RpcTarget {}
 
 export const env: Record<string, unknown> = new Proxy(

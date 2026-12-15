@@ -27,8 +27,16 @@ export interface DurableObjectTransaction extends DurableObjectStorage {
   rollback(): void
 }
 
+export interface SyncKvStorage {
+  get<T = unknown>(key: string): T | undefined
+  put<T = unknown>(key: string, value: T): void
+  delete(key: string): boolean
+  list<T = unknown>(options?: DurableObjectListOptions): Iterable<[string, T]>
+}
+
 export interface DurableObjectStorage {
   readonly sql: SqlStorage
+  readonly kv: SyncKvStorage
   get<T = unknown>(key: string): Promise<T | undefined>
   get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>
   put<T = unknown>(key: string, value: T): Promise<void>
