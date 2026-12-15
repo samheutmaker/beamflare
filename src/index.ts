@@ -67,4 +67,13 @@ export {
   type WorkflowStep,
   type WorkflowStepConfig
 } from "./bindings/WorkflowBinding"
+export {
+  clearAllCaches,
+  createCloudflareCacheStorage,
+  getGlobalCacheStats,
+  type CacheQueryOptions,
+  type CacheStats,
+  type CloudflareCache,
+  type CloudflareCacheStorage
+} from "./bindings/CacheBinding"
 export type * from "./types"

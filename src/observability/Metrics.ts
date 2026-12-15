@@ -24,6 +24,12 @@ export interface PrometheusSnapshotInput {
     readonly phase0Count: number
     readonly phase2Count: number
   } | null
+  readonly cache?: {
+    readonly entries: number
+    readonly bytes: number
+    readonly hits: number
+    readonly misses: number
+  }
 }
 
 export class BeamflareMetrics {
@@ -110,6 +116,24 @@ export class BeamflareMetrics {
       lines.push("# HELP beamflare_quepaxa_phase2_total Total QuePaxa 3-RTT slow-path decisions.")
       lines.push("# TYPE beamflare_quepaxa_phase2_total counter")
       lines.push(`beamflare_quepaxa_phase2_total{node="${n}"} ${snap.quepaxa.phase2Count}`)
+    }
+
+    if (snap.cache) {
+      lines.push("# HELP beamflare_cache_entries Currently stored entries in the Cloudflare Cache API.")
+      lines.push("# TYPE beamflare_cache_entries gauge")
+      lines.push(`beamflare_cache_entries{node="${n}"} ${snap.cache.entries}`)
+
+      lines.push("# HELP beamflare_cache_bytes Total bytes stored in the Cloudflare Cache API.")
+      lines.push("# TYPE beamflare_cache_bytes gauge")
+      lines.push(`beamflare_cache_bytes{node="${n}"} ${snap.cache.bytes}`)
+
+      lines.push("# HELP beamflare_cache_hits_total Total Cloudflare Cache API hits.")
+      lines.push("# TYPE beamflare_cache_hits_total counter")
+      lines.push(`beamflare_cache_hits_total{node="${n}"} ${snap.cache.hits}`)
+
+      lines.push("# HELP beamflare_cache_misses_total Total Cloudflare Cache API misses.")
+      lines.push("# TYPE beamflare_cache_misses_total counter")
+      lines.push(`beamflare_cache_misses_total{node="${n}"} ${snap.cache.misses}`)
     }
 
     lines.push("# HELP beamflare_process_uptime_seconds Node process uptime in seconds.")

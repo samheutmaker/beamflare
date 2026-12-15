@@ -34,6 +34,8 @@
     "test:platform": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/workflows-agents-mcp-e2e.mjs",
     "bench:platform": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/bench-platform-frameworks-vs-workerd.mjs",
     "test:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/d1-queues-e2e.mjs",
+    "test:cache": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/cache-api-e2e.mjs",
+    "bench:cache": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/cache-api-e2e.mjs --bench",
     "bench:d1-queues": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/bench-d1-queues-vs-workerd.mjs",
     "test:inference": "SUNBEAM_RUNTIME_DIR=../tsbeam/runtime node test/inference-migration-e2e.mjs",
     "test:all": "npm run typecheck && npm test && npm run test:spec && npm run test:security && npm run test:cluster && npm run test:chaos && npm run test:wrangler && npm run test:obs && npm run test:prod && npm run test:track-a && npm run test:track-b && npm run test:load",

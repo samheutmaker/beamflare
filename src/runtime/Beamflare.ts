@@ -16,6 +16,7 @@ import {
   type WranglerDeployCallbacks
 } from "../api/WranglerApi"
 import { AssetsStore } from "../bindings/AssetsStore"
+import { getGlobalCacheStats } from "../bindings/CacheBinding"
 import { createD1DatabaseBinding, type D1Database } from "../bindings/D1Binding"
 import { QueueBroker, type QueueConsumerConfig } from "../bindings/QueueBinding"
 import { WorkflowEngine } from "../bindings/WorkflowBinding"
@@ -1503,7 +1504,8 @@ export const start = (
               phase0Count: qp.phase0FastDecisions,
               phase2Count: qp.phase2SlowDecisions
             }
-          : null
+          : null,
+        cache: getGlobalCacheStats()
       })
     }
 
@@ -1535,6 +1537,7 @@ export const start = (
         schedules: cronScheduler.list(),
         queues: queueBroker.listStats(),
         workflows: workflowEngine.listStats(),
+        cache: getGlobalCacheStats(),
         activeObjects: localActors.raw.size,
         objects,
         objectsSpawned: metrics.raw.get("objects_spawned") ?? 0,
