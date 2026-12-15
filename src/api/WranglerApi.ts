@@ -300,7 +300,8 @@ let nextPoolId = 1
 export const wrapWorkerWithIsolatedOtel = (
   worker: WorkerHandler<any>,
   otelRegistry: Record<string, unknown>,
-  entryModAtom?: string
+  entryModAtom?: string,
+  isolateEntry0Globals?: boolean
 ): WorkerHandler<any> => {
   const canPool =
     Boolean(entryModAtom) &&
@@ -358,7 +359,16 @@ export const wrapWorkerWithIsolatedOtel = (
     readonly loop: unknown
   }
 
-  const entry0: IsolateEntry = { worker, loop: createIsolateLoop ? createIsolateLoop(false) : undefined }
+  const entry0Loop = createIsolateLoop ? createIsolateLoop(Boolean(isolateEntry0Globals)) : undefined
+  let entry0Worker = worker
+  if (isolateEntry0Globals && entry0Loop && typeof (RawHotReload as any).instantiateIsolated === "function") {
+    try {
+      const modExports0: any = (RawHotReload as any).instantiateIsolated(entryModAtom, entry0Loop)
+      const def0 = modExports0?.default ?? modExports0
+      if (typeof def0?.fetch === "function") entry0Worker = def0
+    } catch {}
+  }
+  const entry0: IsolateEntry = { worker: entry0Worker, loop: entry0Loop }
   POOL_ISO_ETS.set(k0, entry0)
   POOL_ISO_ETS.set(cntKey, 1)
 
@@ -521,10 +531,13 @@ const compileAndLoadUploadedWorker = async (options: {
       let code = part.data.toString("utf8")
       totalJsBytes += code.length
       // Auto-detect frameworks that mutate single-threaded module-level scratch globals
-      // synchronously per request (Zod v4 `_zodDesc`, Svelte 5 `ssr_context`).
+      // synchronously per request (Zod v4 `_zodDesc`, Svelte 5 `ssr_context`, Nuxt/Vue 3 `__unctx__`).
       if (
         !hasUnsafeScratchGlobal &&
-        (code.includes("_zodDesc") || code.includes("ssr_context") || code.includes("lifecycle_outside_component"))
+        (code.includes("_zodDesc") ||
+          code.includes("ssr_context") ||
+          code.includes("lifecycle_outside_component") ||
+          code.includes("__unctx__"))
       ) {
         hasUnsafeScratchGlobal = true
       }
@@ -616,6 +629,8 @@ const compileAndLoadUploadedWorker = async (options: {
   // so multiple `@inference-net/otel-cf-workers` scripts can coexist in one BEAM VM cleanly!
   const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
   const savedProcess = globalThis.process
+  const preImportKeys = hasUnsafeScratchGlobal ? new Set(Object.keys(globalThis)) : null
+  let addedGlobalKeys = false
   const isolatedOtel: Record<string, unknown> = {}
   ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
   let modExports: Record<string, any>
@@ -625,6 +640,16 @@ const compileAndLoadUploadedWorker = async (options: {
     ;(globalThis as any)[OTEL_GLOBAL_SYM] = prevOtel
     if (globalThis.process !== savedProcess) {
       ;(globalThis as any).process = savedProcess
+    }
+    if (preImportKeys) {
+      for (const k of Object.keys(globalThis)) {
+        if (!preImportKeys.has(k)) {
+          addedGlobalKeys = true
+          try {
+            delete (globalThis as any)[k]
+          } catch {}
+        }
+      }
     }
   }
   const rawDefault = modExports.default
@@ -682,7 +707,8 @@ const compileAndLoadUploadedWorker = async (options: {
   const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(
     baseWorker,
     isolatedOtel,
-    needsIsolatePool ? entryModAtom : undefined
+    needsIsolatePool ? entryModAtom : undefined,
+    addedGlobalKeys
   )
 
   const durableObjects: Array<DurableObjectBindingConfig> = []

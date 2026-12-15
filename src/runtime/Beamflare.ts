@@ -895,6 +895,8 @@ export const start = (
       RawHotReload.upgradeFromDir(stageBeamDir)
       const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
       const savedProcess = globalThis.process
+      const preImportKeys = payload.needsIsolatePool ? new Set(Object.keys(globalThis)) : null
+      let addedGlobalKeys = false
       const isolatedOtel: Record<string, unknown> = {}
       ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
       let modExports: Record<string, any>
@@ -904,6 +906,16 @@ export const start = (
         ;(globalThis as any)[OTEL_GLOBAL_SYM] = prevOtel
         if (globalThis.process !== savedProcess) {
           ;(globalThis as any).process = savedProcess
+        }
+        if (preImportKeys) {
+          for (const k of Object.keys(globalThis)) {
+            if (!preImportKeys.has(k)) {
+              addedGlobalKeys = true
+              try {
+                delete (globalThis as any)[k]
+              } catch {}
+            }
+          }
         }
       }
       const durableObjects: Array<DurableObjectBindingConfig> = payload.doBindingSpecs.map((spec) => ({
@@ -992,7 +1004,8 @@ export const start = (
         worker: wrapWorkerWithIsolatedOtel(
           baseWorker,
           isolatedOtel,
-          payload.needsIsolatePool ? payload.entryModAtom : undefined
+          payload.needsIsolatePool ? payload.entryModAtom : undefined,
+          addedGlobalKeys
         ),
         scheduledHandler,
         tailHandler,
