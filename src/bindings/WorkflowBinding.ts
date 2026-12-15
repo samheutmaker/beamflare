@@ -728,6 +728,14 @@ export class WorkflowEngine {
     }
   }
 
+  public resumePending(): void {
+    for (const rec of this.instances.values()) {
+      if (rec.status === "queued" || rec.status === "running" || rec.status === "waiting") {
+        this.startExecution(rec)
+      }
+    }
+  }
+
   public listStats(): ReadonlyArray<WorkflowStats> {
     const byName = new Map<
       string,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
+import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import { createRequire } from "node:module"
@@ -47,17 +48,42 @@ async function waitForReady(port, timeoutMs = 20000) {
   throw new Error(`Timed out waiting for beamflare on port ${port}`)
 }
 
+function httpHostReq(port, reqPath, { method = "GET", headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const hdrs = { ...headers }
+    if (body !== null) hdrs["content-length"] = Buffer.byteLength(body)
+    const r = http.request({ hostname: "127.0.0.1", port, path: reqPath, method, headers: hdrs }, (res) => {
+      const chunks = []
+      res.on("data", (c) => chunks.push(c))
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8")
+        resolve({
+          status: res.statusCode || 0,
+          ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
+          text: async () => text,
+          json: async () => JSON.parse(text)
+        })
+      })
+    })
+    r.on("error", reject)
+    if (body !== null) r.end(body)
+    else r.end()
+  })
+}
+
 async function pollWorkflow(port, id, pred, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs
   let last = null
   while (Date.now() < deadline) {
-    const r = await fetch(`http://127.0.0.1:${port}/workflows/${encodeURIComponent(id)}`, {
-      headers: { Host: "workflows.beamflare.test" }
-    })
-    if (r.ok) {
-      last = await r.json()
-      if (pred(last)) return last
-    }
+    try {
+      const r = await httpHostReq(port, `/workflows/${encodeURIComponent(id)}`, {
+        headers: { Host: "workflows.beamflare.test" }
+      })
+      if (r.ok) {
+        last = await r.json()
+        if (pred(last)) return last
+      }
+    } catch {}
     await sleep(40)
   }
   throw new Error(`Timed out polling workflow '${id}'. Last status: ${JSON.stringify(last)}`)
@@ -504,7 +530,7 @@ async function main() {
     // =========================================================================
     console.log("2. Deploying Cloudflare Workflows Worker via `wrangler deploy`...")
     runOrThrow(path.join(WF_DIR, "node_modules/.bin/wrangler"), ["deploy"], WF_DIR, deployEnv)
-    await fetch(`http://127.0.0.1:${PORT}/client/v4/zones/test-zone/workers/routes`, {
+    await httpHostReq(PORT, "/client/v4/zones/test-zone/workers/routes", {
       method: "POST",
       headers: { Authorization: `Bearer ${API_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({ pattern: "workflows.beamflare.test/*", script: "workflows-e2e" })
@@ -512,9 +538,10 @@ async function main() {
     console.log("   PASS  workflows-e2e deployed\n")
 
     const wfFetch = (p, init = {}) =>
-      fetch(`http://127.0.0.1:${PORT}${p}`, {
-        ...init,
-        headers: { Host: "workflows.beamflare.test", ...(init.headers || {}) }
+      httpHostReq(PORT, p, {
+        method: init.method || "GET",
+        headers: { Host: "workflows.beamflare.test", ...(init.headers || {}) },
+        body: init.body !== undefined ? init.body : null
       })
 
     // 2a. Multi-step + exponential retry + sleep + D1 persistence
@@ -620,12 +647,12 @@ async function main() {
     // =========================================================================
     console.log("4. Deploying Cloudflare Agents SDK + Remote MCP Worker via `wrangler deploy`...")
     runOrThrow(path.join(AGENT_MCP_DIR, "node_modules/.bin/wrangler"), ["deploy"], AGENT_MCP_DIR, deployEnv)
-    await fetch(`http://127.0.0.1:${PORT}/client/v4/zones/test-zone/workers/routes`, {
+    await httpHostReq(PORT, "/client/v4/zones/test-zone/workers/routes", {
       method: "POST",
       headers: { Authorization: `Bearer ${API_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({ pattern: "agents.beamflare.test/*", script: "agents-mcp-e2e" })
     })
-    const healthRes = await fetch(`http://127.0.0.1:${PORT}/health`, {
+    const healthRes = await httpHostReq(PORT, "/health", {
       headers: { Host: "agents.beamflare.test" }
     })
     assert.equal(healthRes.status, 200)
@@ -739,6 +766,66 @@ async function main() {
     }
     await mcpClient.close()
     console.log("   PASS  MCP listTools + callTool (DO SQLite) + readResource + 50/50 concurrent tool calls OK\n")
+
+    // =========================================================================
+    // PART C: CRASH / REBOOT DURABILITY (SIGKILL mid-workflow + step memoization!)
+    // =========================================================================
+    console.log("7. Testing Workflow crash/reboot durability (SIGKILL while waiting -> resume -> memoized replay)...")
+    const durStart = await wfFetch("/workflows/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "ord-crash-dur-1",
+        params: { orderId: "ord-crash-dur-1", amount: 7777, requireApproval: true }
+      })
+    })
+    assert.equal(durStart.status, 201)
+    await pollWorkflow(PORT, "ord-crash-dur-1", (s) => s.status === "waiting")
+
+    // SIGKILL the entire Beamflare BEAM VM mid-workflow!
+    try { process.kill(-serverProc.pid, "SIGKILL") } catch {}
+    try { serverProc.kill("SIGKILL") } catch {}
+    await sleep(300)
+
+    // Reboot fresh Beamflare VM on the exact same DATA_DIR!
+    serverProc = spawn(
+      process.env.SUNBEAM_BIN || "sunbeam",
+      ["run", "--name", `bfplat_reboot_${crypto.randomBytes(3).toString("hex")}@127.0.0.1`, "--cookie", COOKIE, "src/server.ts"],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          SUNBEAM_RUNTIME_DIR,
+          TSBEAM_RUNTIME_DIR: SUNBEAM_RUNTIME_DIR,
+          PORT: String(PORT),
+          HOST: "127.0.0.1",
+          DATA_DIR: path.join(rootDir, "data"),
+          STORAGE_ENGINE: "sqlite",
+          BEAMFLARE_API_TOKEN: API_TOKEN
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true
+      }
+    )
+    await waitForReady(PORT)
+
+    // Verify workflow auto-resumed into `waiting` and did NOT re-execute `flaky-charge` (memoized on disk!)
+    await pollWorkflow(PORT, "ord-crash-dur-1", (s) => s.status === "waiting")
+    const attemptsAfterReboot = await (await wfFetch("/workflows/attempts")).json()
+    assert.equal(
+      attemptsAfterReboot["ord-crash-dur-1"] ?? 0,
+      0,
+      `flaky-charge must be memoized from disk after reboot, not re-executed (got ${JSON.stringify(attemptsAfterReboot)})`
+    )
+    await wfFetch("/workflows/ord-crash-dur-1/event", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "order-approved", payload: { approvedBy: "reboot-recovery" } })
+    })
+    const doneAfterReboot = await pollWorkflow(PORT, "ord-crash-dur-1", (s) => s.status === "complete")
+    assert.equal(doneAfterReboot.output.approvedBy, "reboot-recovery")
+    assert.equal(doneAfterReboot.output.amount, 7777)
+    console.log("   PASS  Workflow survived SIGKILL + reboot, replayed memoized steps (0 re-runs), completed on sendEvent!\n")
 
     console.log("======================================================================")
     console.log("  ALL PLATFORM E2E CHECKS PASSED (Workflows + Agents SDK + Remote MCP)")

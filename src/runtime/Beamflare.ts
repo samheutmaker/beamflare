@@ -895,7 +895,8 @@ export const start = (
       RawHotReload.upgradeFromDir(stageBeamDir)
       const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
       const savedProcess = globalThis.process
-      const preImportKeys = payload.needsIsolatePool ? new Set(Object.keys(globalThis)) : null
+      const preImportKeys = payload.needsIsolatePool ? new Set(Object.getOwnPropertyNames(globalThis)) : null
+      const PROTECTED_GLOBALS = new Set(["process", "Buffer", "navigator", "global", "globalThis", "console"])
       let addedGlobalKeys = false
       const isolatedOtel: Record<string, unknown> = {}
       ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
@@ -908,8 +909,8 @@ export const start = (
           ;(globalThis as any).process = savedProcess
         }
         if (preImportKeys) {
-          for (const k of Object.keys(globalThis)) {
-            if (!preImportKeys.has(k)) {
+          for (const k of Object.getOwnPropertyNames(globalThis)) {
+            if (!preImportKeys.has(k) && !PROTECTED_GLOBALS.has(k)) {
               addedGlobalKeys = true
               try {
                 delete (globalThis as any)[k]
@@ -1159,6 +1160,7 @@ export const start = (
           console.error(`[beamflare] failed reading persisted deploy '${dir}':`, err)
         }
       }
+      workflowEngine.resumePending()
     }
 
     const wranglerCallbacks: WranglerDeployCallbacks = {

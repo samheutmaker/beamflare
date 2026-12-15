@@ -346,7 +346,7 @@ export const wrapWorkerWithIsolatedOtel = (
   // Each isolate owns its own module-level state AND its own turn-locked Erlang microtask loop
   // (`createIsolateLoop`), delivering 100% V8-equivalent single-threaded isolate semantics per
   // request (zero Zod v4 `_zodDesc` / Svelte 5 `ssr_context` races) across all BEAM CPU cores!
-  const MAX_ISOLATES = 24
+  const MAX_ISOLATES = Math.min(16, Math.max(4, os.cpus().length))
   const poolId = nextPoolId++
   const cntKey = `c:${poolId}`
   const keyFor = (idx: number) => `${poolId}:${idx}`
@@ -531,13 +531,15 @@ const compileAndLoadUploadedWorker = async (options: {
       let code = part.data.toString("utf8")
       totalJsBytes += code.length
       // Auto-detect frameworks that mutate single-threaded module-level scratch globals
-      // synchronously per request (Zod v4 `_zodDesc`, Svelte 5 `ssr_context`, Nuxt/Vue 3 `__unctx__`).
+      // synchronously per request or schedule SSR via setTimeout(fn, 0) (Zod v4 `_zodDesc`,
+      // Svelte 5 `ssr_context`, Nuxt/Vue 3 `__unctx__`, React 19 `renderToReadableStream`).
       if (
         !hasUnsafeScratchGlobal &&
         (code.includes("_zodDesc") ||
           code.includes("ssr_context") ||
           code.includes("lifecycle_outside_component") ||
-          code.includes("__unctx__"))
+          code.includes("__unctx__") ||
+          code.includes("renderToReadableStream"))
       ) {
         hasUnsafeScratchGlobal = true
       }
@@ -627,9 +629,19 @@ const compileAndLoadUploadedWorker = async (options: {
 
   // Dynamically import the freshly hot-loaded BEAM module with an isolated OTel global registry
   // so multiple `@inference-net/otel-cf-workers` scripts can coexist in one BEAM VM cleanly!
+  if (
+    !needsIsolatePool &&
+    process.env.BEAMFLARE_ISOLATE_POOL !== "0" &&
+    hasUnsafeScratchGlobal &&
+    totalJsBytes <= 2 * 1024 * 1024
+  ) {
+    needsIsolatePool = true
+  }
+
   const prevOtel = (globalThis as any)[OTEL_GLOBAL_SYM]
   const savedProcess = globalThis.process
-  const preImportKeys = hasUnsafeScratchGlobal ? new Set(Object.keys(globalThis)) : null
+  const preImportKeys = needsIsolatePool ? new Set(Object.getOwnPropertyNames(globalThis)) : null
+  const PROTECTED_GLOBALS = new Set(["process", "Buffer", "navigator", "global", "globalThis", "console"])
   let addedGlobalKeys = false
   const isolatedOtel: Record<string, unknown> = {}
   ;(globalThis as any)[OTEL_GLOBAL_SYM] = isolatedOtel
@@ -642,8 +654,8 @@ const compileAndLoadUploadedWorker = async (options: {
       ;(globalThis as any).process = savedProcess
     }
     if (preImportKeys) {
-      for (const k of Object.keys(globalThis)) {
-        if (!preImportKeys.has(k)) {
+      for (const k of Object.getOwnPropertyNames(globalThis)) {
+        if (!preImportKeys.has(k) && !PROTECTED_GLOBALS.has(k)) {
           addedGlobalKeys = true
           try {
             delete (globalThis as any)[k]
@@ -695,15 +707,6 @@ const compileAndLoadUploadedWorker = async (options: {
             )
           }
         }
-  if (
-    !needsIsolatePool &&
-    process.env.BEAMFLARE_ISOLATE_POOL !== "0" &&
-    hasUnsafeScratchGlobal &&
-    totalJsBytes <= 2 * 1024 * 1024
-  ) {
-    needsIsolatePool = true
-  }
-
   const worker: WorkerHandler<any> = wrapWorkerWithIsolatedOtel(
     baseWorker,
     isolatedOtel,
