@@ -8,6 +8,7 @@ import {
   HotReload as RawHotReload
 } from "sunbeam"
 import {
+  disposeWorkerPool,
   OTEL_GLOBAL_SYM,
   wrapWorkerWithIsolatedOtel,
   type DeployedScriptRecord,
@@ -159,6 +160,13 @@ export const start = (
     const spawningActors = new Map<string, Promise<string>>()
     const env: Record<string, unknown> = { ...(config.vars ?? {}) }
     const deployedScripts = new Map<string, DeployedScriptRecord>()
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        for (const rec of deployedScripts.values()) {
+          disposeWorkerPool(rec.worker)
+        }
+      })
+    )
     let activeWorker:
       | { readonly scriptName: string; readonly worker: NonNullable<BeamflareConfig["worker"]>; readonly env: Record<string, unknown> }
       | undefined = config.worker ? { scriptName: "default", worker: config.worker, env } : undefined
@@ -863,8 +871,12 @@ export const start = (
         env[k] = v
       }
 
+      const prevRecord = deployedScripts.get(record.scriptName)
       scriptEnvs.set(record.scriptName, targetEnv)
       deployedScripts.set(record.scriptName, record)
+      if (prevRecord && prevRecord.worker !== record.worker) {
+        disposeWorkerPool(prevRecord.worker)
+      }
       recordVersionInHistory(toDeployPayload(record), record.deployedAt)
       activeScriptName = record.scriptName
       activeWorker = { scriptName: record.scriptName, worker: record.worker, env: targetEnv }

@@ -291,6 +291,24 @@ export function connect(_address, _options) {
 `
 
 export const OTEL_GLOBAL_SYM = Symbol.for("opentelemetry.js.api.1")
+export const POOL_DISPOSE_SYM = Symbol.for("beamflare.isolatePool.dispose")
+
+export const disposeWorkerPool = (worker: WorkerHandler<any> | undefined): void => {
+  const fn = (worker as any)?.[POOL_DISPOSE_SYM]
+  if (typeof fn === "function") {
+    try {
+      fn()
+    } catch {}
+  }
+}
+
+const parsePrewarmIsolates = (maxIsolates: number): number => {
+  const raw = process.env.BEAMFLARE_PREWARM_ISOLATES
+  if (raw === undefined || raw === "") return Math.min(4, maxIsolates)
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0
+  return Math.min(parsed, maxIsolates)
+}
 
 // Long-lived ETS tables owned by the boot process (never destroyed when a deploy HTTP handler exits!)
 const POOL_BUSY_ETS: any = typeof RawETS?.create === "function" ? RawETS.create() : null
@@ -342,22 +360,34 @@ export const wrapWorkerWithIsolatedOtel = (
     }
   }
 
-  // Per-Worker Lazy Isolate Pool (1 -> up to 24 single-threaded isolates, lock-free ETS acquire):
+  // Per-Worker Isolate Pool (1 -> up to CPU count single-threaded isolates, lock-free ETS acquire):
   // Each isolate owns its own module-level state AND its own turn-locked Erlang microtask loop
   // (`createIsolateLoop`), delivering 100% V8-equivalent single-threaded isolate semantics per
   // request (zero Zod v4 `_zodDesc` / Svelte 5 `ssr_context` races) across all BEAM CPU cores!
+  // Pre-warms `PREWARM_ISOLATES` (default 4) asynchronously after deploy and scales up
+  // non-blockingly under burst load so cold bursts never stall on synchronous instantiation.
   const MAX_ISOLATES = Math.min(16, Math.max(4, os.cpus().length))
+  const PREWARM_ISOLATES = parsePrewarmIsolates(MAX_ISOLATES)
+  const MAX_CONCURRENT_PREWARM = Math.min(3, Math.max(1, PREWARM_ISOLATES - 1))
+  const MAX_CONCURRENT_GROW = Math.min(4, Math.max(2, Math.floor(MAX_ISOLATES / 2)))
   const poolId = nextPoolId++
   const cntKey = `c:${poolId}`
+  const warmingKey = `wg:${poolId}`
   const keyFor = (idx: number) => `${poolId}:${idx}`
   const k0 = keyFor(0)
   const createIsolateLoop: ((isolateGlobals?: boolean) => unknown) | undefined = (RawHotReload as any).createIsolateLoop
+  const stopIsolateLoop: ((loop: unknown) => void) | undefined = (RawHotReload as any).stopIsolateLoop
+  const instantiateIsolatedAsync: ((modAtom: string, loop?: unknown) => Promise<any>) | undefined =
+    (RawHotReload as any).instantiateIsolatedAsync
   const withIsolatedTurn: ((loop: unknown, fn: () => any) => any) | undefined = (RawHotReload as any).withIsolatedTurn
 
   interface IsolateEntry {
     readonly worker: WorkerHandler<any>
     readonly loop: unknown
   }
+
+  let disposed = false
+  const prewarmTimers = new Set<any>()
 
   const entry0Loop = createIsolateLoop ? createIsolateLoop(Boolean(isolateEntry0Globals)) : undefined
   let entry0Worker = worker
@@ -376,28 +406,150 @@ export const wrapWorkerWithIsolatedOtel = (
   const wHeadKey = `wh:${poolId}`
   const waiterKey = (seq: number) => `w:${poolId}:${seq}`
 
+  const stopLoopSafe = (loop: unknown): void => {
+    if (stopIsolateLoop && loop) {
+      try {
+        stopIsolateLoop(loop)
+      } catch {}
+    }
+  }
+
+  const hasPendingWaiters = (): boolean => {
+    const tail: number = POOL_BUSY_ETS.get(wTailKey) || 0
+    if (tail <= 0) return false
+    const head: number = POOL_BUSY_ETS.get(wHeadKey) || 1
+    return head <= tail
+  }
+
+  const disposedFallbackSlot = (): { readonly key: string; readonly entry: IsolateEntry } => ({
+    key: "",
+    entry: { worker, loop: undefined }
+  })
+
   const releaseSlot = (key: string, entry: IsolateEntry): void => {
+    if (key === "") return
+    if (disposed) {
+      POOL_ISO_ETS.delete(key)
+      POOL_BUSY_ETS.delete(key)
+      stopLoopSafe(entry.loop)
+      return
+    }
     const tail: number = POOL_BUSY_ETS.get(wTailKey) || 0
     if (tail > 0) {
       const startHead: number = POOL_BUSY_ETS.get(wHeadKey) || 1
+      let firstMiss = -1
       for (let seq = startHead; seq <= tail; seq++) {
         const resolver = POOL_BUSY_ETS.take(waiterKey(seq)) as
           | ((slot: { readonly key: string; readonly entry: IsolateEntry }) => void)
           | undefined
         if (resolver !== undefined) {
-          POOL_BUSY_ETS.set(wHeadKey, seq + 1)
+          if (firstMiss === -1) POOL_BUSY_ETS.set(wHeadKey, seq + 1)
           resolver({ key, entry })
           return
         }
+        if (firstMiss === -1) firstMiss = seq
       }
-      if (startHead <= tail) {
-        POOL_BUSY_ETS.set(wHeadKey, tail + 1)
+      // Advance wHeadKey past completed slots strictly before `tail`, never past `tail` itself
+      // so a waiter that just incremented wTailKey and hasn't inserted yet can never be skipped.
+      if (startHead < tail) {
+        POOL_BUSY_ETS.set(wHeadKey, tail)
       }
     }
     POOL_BUSY_ETS.delete(key)
   }
 
-  const tryAcquireOrGrowSync = (): { readonly key: string; readonly entry: IsolateEntry } | null => {
+  const startSlotWarmAsync = (idx: number, k: string): void => {
+    if (disposed) {
+      POOL_BUSY_ETS.updateCounter(warmingKey, -1, 0)
+      POOL_BUSY_ETS.delete(k)
+      return
+    }
+    const loop = createIsolateLoop ? createIsolateLoop(true) : undefined
+    const finishReady = (modExports: any) => {
+      POOL_BUSY_ETS.updateCounter(warmingKey, -1, 0)
+      if (disposed) {
+        POOL_BUSY_ETS.delete(k)
+        stopLoopSafe(loop)
+        return
+      }
+      const def = modExports?.default ?? modExports
+      const isoWorker = typeof def?.fetch === "function" ? def : worker
+      const entry: IsolateEntry = { worker: isoWorker, loop }
+      POOL_ISO_ETS.set(k, entry)
+      const prevCnt: number = POOL_ISO_ETS.get(cntKey) || 1
+      if (idx + 1 > prevCnt) POOL_ISO_ETS.set(cntKey, idx + 1)
+      releaseSlot(k, entry)
+      // Chain next pre-warm or demand-grow slot cleanly without stampeding
+      if (!disposed) {
+        if (hasPendingWaiters()) {
+          kickAsyncWarm(MAX_ISOLATES, MAX_CONCURRENT_GROW)
+        } else if (PREWARM_ISOLATES > 1 && (POOL_ISO_ETS.get(cntKey) || 1) < PREWARM_ISOLATES) {
+          kickAsyncWarm(PREWARM_ISOLATES, MAX_CONCURRENT_PREWARM)
+        }
+      }
+    }
+    const finishError = () => {
+      POOL_BUSY_ETS.updateCounter(warmingKey, -1, 0)
+      POOL_BUSY_ETS.delete(k)
+      stopLoopSafe(loop)
+    }
+    if (instantiateIsolatedAsync && entryModAtom) {
+      try {
+        instantiateIsolatedAsync(entryModAtom, loop).then(finishReady, finishError)
+      } catch {
+        finishError()
+      }
+    } else {
+      try {
+        const modExports: any = (RawHotReload as any).instantiateIsolated(entryModAtom, loop)
+        finishReady(modExports)
+      } catch {
+        finishError()
+      }
+    }
+  }
+
+  // Deduplicated non-blocking slot warmer: claims uncreated slots atomically via
+  // `POOL_BUSY_ETS.insertNew(k, 1)` up to `targetCount` with at most `maxConcurrent`
+  // simultaneous `instantiateIsolatedAsync` calls in flight.
+  const kickAsyncWarm = (targetCount: number, maxConcurrent: number): void => {
+    if (disposed || targetCount <= 1 || maxConcurrent <= 0) return
+    const limit = Math.min(targetCount, MAX_ISOLATES)
+    for (let idx = 1; idx < limit; idx++) {
+      if (disposed) return
+      const curWarming: number = POOL_BUSY_ETS.get(warmingKey) || 0
+      if (curWarming >= maxConcurrent) return
+      const k = keyFor(idx)
+      if (POOL_ISO_ETS.get(k) !== undefined) continue
+      if (POOL_BUSY_ETS.insertNew(k, 1)) {
+        if (POOL_ISO_ETS.get(k) !== undefined) {
+          POOL_BUSY_ETS.delete(k)
+          continue
+        }
+        const nowWarming: number = POOL_BUSY_ETS.updateCounter(warmingKey, 1, 0)
+        if (nowWarming > maxConcurrent) {
+          POOL_BUSY_ETS.updateCounter(warmingKey, -1, 0)
+          POOL_BUSY_ETS.delete(k)
+          return
+        }
+        startSlotWarmAsync(idx, k)
+      }
+    }
+  }
+
+  // Schedule asynchronous background pre-warming right after deploy/restore so
+  // `wrangler deploy` and `activateDeployedRecord` return immediately (+0ms)!
+  if (PREWARM_ISOLATES > 1 && instantiateIsolatedAsync) {
+    const t = setTimeout(() => {
+      prewarmTimers.delete(t)
+      if (!disposed) {
+        kickAsyncWarm(PREWARM_ISOLATES, MAX_CONCURRENT_PREWARM)
+      }
+    }, 15)
+    prewarmTimers.add(t)
+  }
+
+  const tryAcquireExistingSync = (): { readonly key: string; readonly entry: IsolateEntry } | null => {
     const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
     for (let idx = 0; idx < curCount; idx++) {
       const k = keyFor(idx)
@@ -407,37 +559,22 @@ export const wrapWorkerWithIsolatedOtel = (
         POOL_BUSY_ETS.delete(k)
       }
     }
-    if (curCount < MAX_ISOLATES) {
-      for (let idx = curCount; idx < MAX_ISOLATES; idx++) {
-        const k = keyFor(idx)
-        if (POOL_BUSY_ETS.insertNew(k, 1)) {
-          try {
-            let entry: IsolateEntry | undefined = POOL_ISO_ETS.get(k)
-            if (!entry) {
-              const loop = createIsolateLoop ? createIsolateLoop(true) : undefined
-              const modExports: any = (RawHotReload as any).instantiateIsolated(entryModAtom, loop)
-              const def = modExports?.default ?? modExports
-              const isoWorker = typeof def?.fetch === "function" ? def : worker
-              entry = { worker: isoWorker, loop }
-              POOL_ISO_ETS.set(k, entry)
-              const prevCnt: number = POOL_ISO_ETS.get(cntKey) || 1
-              if (idx + 1 > prevCnt) POOL_ISO_ETS.set(cntKey, idx + 1)
-            }
-            return { key: k, entry }
-          } catch (err) {
-            POOL_BUSY_ETS.delete(k)
-            throw err
-          }
-        }
-      }
-    }
     return null
   }
 
   const acquireSlot = async (): Promise<{ readonly key: string; readonly entry: IsolateEntry }> => {
     while (true) {
-      const immediate = tryAcquireOrGrowSync()
+      if (disposed) return disposedFallbackSlot()
+      const immediate = tryAcquireExistingSync()
       if (immediate !== null) return immediate
+      // Trigger non-blocking background scale-up (deduplicated & capped) instead of
+      // stalling the request path on synchronous `instantiateIsolated`!
+      if (!disposed) {
+        const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
+        if (curCount < MAX_ISOLATES) {
+          kickAsyncWarm(MAX_ISOLATES, MAX_CONCURRENT_GROW)
+        }
+      }
       const slot = await new Promise<{ readonly key: string; readonly entry: IsolateEntry } | null>((resolve) => {
         let settled = false
         const finish = (val: { readonly key: string; readonly entry: IsolateEntry } | null) => {
@@ -447,6 +584,10 @@ export const wrapWorkerWithIsolatedOtel = (
         }
         const seq: number = POOL_BUSY_ETS.updateCounter(wTailKey, 1, 0)
         const wk = waiterKey(seq)
+        const retractAdvanceHead = () => {
+          const curHead: number = POOL_BUSY_ETS.get(wHeadKey) || 1
+          if (curHead === seq) POOL_BUSY_ETS.set(wHeadKey, seq + 1)
+        }
         const wrappedResolve = (s: { readonly key: string; readonly entry: IsolateEntry }) => {
           if (settled) {
             releaseSlot(s.key, s.entry)
@@ -457,15 +598,17 @@ export const wrapWorkerWithIsolatedOtel = (
         }
         const fallbackTimer = setTimeout(() => {
           if (!settled && POOL_BUSY_ETS.take(wk) !== undefined) {
+            retractAdvanceHead()
             finish(null)
           }
         }, 2)
         POOL_BUSY_ETS.set(wk, wrappedResolve)
         // Dekker re-check: if a slot was released concurrently before our waiter was visible,
         // claim it atomically and retract our waiter entry immediately.
-        const raced = tryAcquireOrGrowSync()
+        const raced = tryAcquireExistingSync()
         if (raced !== null) {
           if (POOL_BUSY_ETS.take(wk) !== undefined) {
+            retractAdvanceHead()
             clearTimeout(fallbackTimer)
             finish(raced)
           } else {
@@ -485,6 +628,7 @@ export const wrapWorkerWithIsolatedOtel = (
   const rrKey = `rr:${poolId}`
 
   const tryAcquireSync = (): { readonly key: string; readonly entry: IsolateEntry } | null => {
+    if (disposed) return disposedFallbackSlot()
     const curCount: number = POOL_ISO_ETS.get(cntKey) || 1
     if (curCount === 1) {
       if (POOL_BUSY_ETS.insertNew(k0, 1)) return { key: k0, entry: entry0 }
@@ -503,7 +647,45 @@ export const wrapWorkerWithIsolatedOtel = (
     return null
   }
 
-  return {
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    for (const t of prewarmTimers) {
+      try {
+        clearTimeout(t)
+      } catch {}
+    }
+    prewarmTimers.clear()
+    for (let idx = 0; idx < MAX_ISOLATES; idx++) {
+      const k = keyFor(idx)
+      if (POOL_BUSY_ETS.insertNew(k, 1)) {
+        const entry: IsolateEntry | undefined = POOL_ISO_ETS.take(k)
+        POOL_BUSY_ETS.delete(k)
+        if (entry) stopLoopSafe(entry.loop)
+      }
+      // If slot is busy (in-flight request or in-flight warm task), releaseSlot / finishReady
+      // observes `disposed === true` and stops its IsoLoop + deletes its ETS entries cleanly!
+    }
+    const tail: number = POOL_BUSY_ETS.get(wTailKey) || 0
+    if (tail > 0) {
+      const startHead: number = POOL_BUSY_ETS.get(wHeadKey) || 1
+      for (let seq = startHead; seq <= tail; seq++) {
+        const resolver = POOL_BUSY_ETS.take(waiterKey(seq)) as
+          | ((slot: { readonly key: string; readonly entry: IsolateEntry }) => void)
+          | undefined
+        if (resolver !== undefined) {
+          resolver(disposedFallbackSlot())
+        }
+      }
+    }
+    POOL_ISO_ETS.delete(cntKey)
+    POOL_BUSY_ETS.delete(rrKey)
+    POOL_BUSY_ETS.delete(warmingKey)
+    POOL_BUSY_ETS.delete(wTailKey)
+    POOL_BUSY_ETS.delete(wHeadKey)
+  }
+
+  const wrapped: WorkerHandler<any> = {
     ...worker,
     fetch: (request: Request, env: any, ctx: any): Promise<Response> | Response => {
       const fast = tryAcquireSync()
@@ -542,6 +724,8 @@ export const wrapWorkerWithIsolatedOtel = (
       })()
     }
   }
+  ;(wrapped as any)[POOL_DISPOSE_SYM] = dispose
+  return wrapped
 }
 
 const compileAndLoadUploadedWorker = async (options: {
